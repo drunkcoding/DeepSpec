@@ -1,0 +1,26 @@
+# SGLang / vLLM SM120 Blackwell Serving & Regeneration Image for DeepSeek-V4.1-Flash-1214 + DSpark
+# Optimized for dual-socket AMD EPYC 9965 + 8x RTX PRO 5000 72GB (sm_120, PCIe Gen5, 188.8 GiB CPU Engram)
+FROM lmsysorg/sglang:latest
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TORCH_CUDA_ARCH_LIST="12.0" \
+    SGLANG_ENABLE_JIT_DEEPGEMM=1 \
+    OMP_NUM_THREADS=12
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        numactl \
+        libnuma-dev \
+        jq \
+        git \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --upgrade \
+        "huggingface_hub[cli]>=0.29.0" \
+        "safetensors>=0.5.2" \
+        "aiohttp>=3.10.0" \
+        "tqdm>=4.66.0"
+
+WORKDIR /workspace/DeepSpec

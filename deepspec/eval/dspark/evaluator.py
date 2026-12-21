@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 from pathlib import Path
+import random
 from types import SimpleNamespace
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 
+from deepspec.data.parser import encode_chat_messages
 from deepspec.eval.base_evaluator import (
     BaseEvaluator,
     DraftProposal,
     VerificationResult,
     assert_no_final_target_layer,
     generate_decoding_sample,
+    load_and_process_dataset,
+    resolve_stop_token_ids,
 )
 from deepspec.eval.dspark.confidence_head import ConfidenceHeadRecorder
 from deepspec.eval.dspark.draft_ops import (
@@ -20,9 +24,10 @@ from deepspec.eval.dspark.draft_ops import (
     forward_dspark_draft_block,
 )
 from deepspec.modeling.dspark.common import extract_context_feature
+from deepspec.modeling.dspark.deepseek_v41 import DeepSeekV41DSparkModel
 from deepspec.modeling.dspark.gemma4 import Gemma4DSparkModel
 from deepspec.modeling.dspark.qwen3 import Qwen3DSparkModel
-from deepspec.utils import jsonable
+from deepspec.utils import jsonable, seed_all
 
 
 CONFIDENCE_NUM_BINS = 20
@@ -223,3 +228,67 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
 
 class Gemma4DSparkEvaluator(Qwen3DSparkEvaluator):
     draft_model_cls = Gemma4DSparkModel
+
+
+class DeepSeekV41DSparkEvaluator(Qwen3DSparkEvaluator):
+    """
+    Evaluates either a full DeepSpec `step_*` checkpoint OR a standalone `serving_dspark/` /
+    extracted `1214` sidecar checkpoint (borrowing frozen `embed_tokens` and `lm_head` from
+    `target_model` at runtime).
+    """
+
+    draft_model_cls = DeepSeekV41DSparkModel
+
+    def build_models(self) -> tuple[object, DeepSeekV41DSparkModel, AutoTokenizer]:
+        target_model = AutoModelForCausalLM.from_pretrained(
+            self.args.target_name_or_path,
+            dtype=torch.bfloat16,
+            attn_implementation=self.EVAL_ATTN_IMPLEMENTATION,
+            trust_remote_code=True,
+        ).to(device=self.device).eval()
+
+        draft_model = self.draft_model_cls.from_pretrained(
+            self.args.draft_name_or_path,
+            dtype=torch.bfloat16,
+            attn_implementation=self.EVAL_ATTN_IMPLEMENTATION,
+        ).to(self.device).eval()
+
+        draft_model.initialize_embeddings_and_head(
+            embed_tokens=target_model.get_input_embeddings(),
+            lm_head=target_model.get_output_embeddings(),
+            freeze=True,
+        )
+        assert_no_final_target_layer(target_model, draft_model.target_layer_ids)
+        assert 0.0 <= float(self.args.confidence_threshold) <= 1.0
+        tokenizer = AutoTokenizer.from_pretrained(self.args.target_name_or_path, trust_remote_code=True)
+        return target_model, draft_model, tokenizer
+
+    def run_dataset(self, *, dataset_name: str, max_samples: int | None):
+        seed_all(int(self.args.seed))
+        dataset = load_and_process_dataset(dataset_name)
+        if max_samples is not None and len(dataset) > max_samples:
+            rng = random.Random(int(self.args.seed))
+            dataset = list(dataset)
+            rng.shuffle(dataset)
+            dataset = dataset[:max_samples]
+
+        enable_thinking = bool(getattr(self.args, "enable_thinking", False))
+        stop_token_ids = resolve_stop_token_ids(self.target_model, self.tokenizer)
+        responses = []
+        for idx in range(self.global_rank, len(dataset), self.world_size):
+            seed_all(int(self.args.seed) + idx)
+            instance = dataset[idx]
+            messages = [{"role": "user", "content": instance["turns"][0]}]
+            input_ids = encode_chat_messages(
+                self.tokenizer,
+                messages,
+                add_generation_prompt=True,
+                enable_thinking=enable_thinking,
+            ).to(self.device)
+            responses.append(
+                self.generate_one_sample(
+                    input_ids=input_ids,
+                    stop_token_ids=stop_token_ids,
+                )
+            )
+        return responses

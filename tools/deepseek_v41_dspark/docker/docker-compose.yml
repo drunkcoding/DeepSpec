@@ -1,0 +1,272 @@
+name: deepspec-deepseek-v41-dspark
+
+# Native DeepSpec Orchestration for DeepSeek-V4.1-Flash-1214 + DSpark (SM120 8x 72GB = 576 GB VRAM)
+#
+# Hardware Roofline Note:
+#   With 188.8 GiB FP8 Engram tables offloaded to pinned host RAM (`layers 1, 14`),
+#   `DeepSeek-V4.1-Flash-1214` GPU weights occupy ~298 GiB (~37.25 GiB/GPU across 8 GPUs)
+#   and CANNOT fit on 4x 72GB GPUs (288 GiB -> OOM). Two topologies are supported:
+#   1) Single-Node 8x 72GB Rolling-Shard Mode (`--profile regen`, `--profile cache`, `--profile train`):
+#      - Phase A: all 8 GPUs regenerate `reasoning_effort=100` traces & extract rolling 20K-sample
+#        `TargetCache` shards (~3.05 TiB/shard) with `--no-enable-decoder-swa-bounded-replay`.
+#      - Phase B: all 8 GPUs run `DeepSeekV41DSparkTrainer` FSDP `shard_grad_op`.
+#   2) Two-Node (8+8) Disaggregated Online OR Single-Node Colocated Low-VRAM Mode (`--profile tap`, `--profile online`):
+#      - `dsv41-tap-server` streams 4-stream mHC residual-mean taps `[36, 37, 38]` over `DSTAP002`.
+#      - `deepspec-dsv41-online` trains `DeepSeekV41DSparkTrainer` via `OnlineTapDataset`.
+#   3) Post-Training Quantization & Calibration (`--profile qat`, `--profile quant`):
+#      - `BF16` -> `FP8_DYNAMIC` -> 1-epoch `NVFP4/MXFP4 QAT-LoRA` -> `NVFP4` export.
+
+x-common-volumes: &common-volumes
+  - ${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface
+  - ../../../:/workspace/DeepSpec
+  - ${CKPT_ROOT:-~/checkpoints}:/root/checkpoints
+  - ${TB_ROOT:-~/tensorboard}:/root/tensorboard
+  - ${DATA_ROOT:-../../../artifacts}:/workspace/DeepSpec/artifacts
+
+services:
+  dsv41-sglang-regen:
+    build:
+      context: ../../../
+      dockerfile: tools/deepseek_v41_dspark/docker/Dockerfile.sglang_dsv41
+    image: local/deepspec-sglang-dsv41:latest
+    container_name: deepspec-dsv41-sglang
+    profiles: ["regen"]
+    ipc: host
+    shm_size: "256gb"
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    network_mode: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${ALL_GPUS:-0,1,2,3,4,5,6,7}
+      - CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+      - HF_TOKEN=${HF_TOKEN:-}
+      - TARGET_MODEL=${TARGET_MODEL:-deepseek-ai/DeepSeek-V4.1-Flash-1214}
+      - SGLANG_PORT=${SGLANG_PORT:-30000}
+    volumes: *common-volumes
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1", "2", "3", "4", "5", "6", "7"]
+              capabilities: [gpu]
+    working_dir: /workspace/DeepSpec
+    command: >
+      bash -lc "
+      python3 -m sglang.launch_server
+        --model-path \"$${TARGET_MODEL}\"
+        --tp-size 8
+        --dp-size 8
+        --enable-dp-attention
+        --ep-size 8
+        --engram-config '{\"placement\": \"cpu\"}'
+        --no-enable-decoder-swa-bounded-replay
+        --context-length 32768
+        --mem-fraction-static 0.82
+        --host 0.0.0.0
+        --port \"$${SGLANG_PORT}\"
+        --trust-remote-code
+      "
+
+  dsv41-rolling-cache:
+    build:
+      context: ../../../
+      dockerfile: tools/deepseek_v41_dspark/docker/Dockerfile.deepspec
+    image: local/deepspec-dsv41:latest
+    container_name: deepspec-dsv41-rolling-cache
+    profiles: ["cache"]
+    ipc: host
+    shm_size: "256gb"
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    network_mode: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${ALL_GPUS:-0,1,2,3,4,5,6,7}
+      - CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+      - HF_TOKEN=${HF_TOKEN:-}
+      - TARGET_MODEL=${TARGET_MODEL:-deepseek-ai/DeepSeek-V4.1-Flash-1214}
+    volumes: *common-volumes
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1", "2", "3", "4", "5", "6", "7"]
+              capabilities: [gpu]
+    working_dir: /workspace/DeepSpec
+    command: >
+      bash -lc "
+      python3 tools/deepseek_v41_dspark/scripts/tap_server_dsv41.py build-rolling-cache
+        --model \"$${TARGET_MODEL}\"
+        --input-jsonl ${CACHE_JSONL:-/workspace/DeepSpec/artifacts/datasets/dsv41_1214_private_85_replay_15.jsonl}
+        --output-dir ${CACHE_OUT_DIR:-/workspace/DeepSpec/artifacts/cache/dsv41_1214_shard_00}
+        --sample-offset ${SAMPLE_OFFSET:-0}
+        --max-samples ${SHARD_SAMPLES:-20000}
+        --max-length ${MAX_SEQ_LEN:-4096}
+      "
+
+  deepspec-dsv41-trainer:
+    image: local/deepspec-dsv41:latest
+    container_name: deepspec-dsv41-trainer
+    profiles: ["train"]
+    ipc: host
+    shm_size: "128gb"
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    network_mode: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${TRAIN_GPUS:-0,1,2,3,4,5,6,7}
+      - CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes: *common-volumes
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1", "2", "3", "4", "5", "6", "7"]
+              capabilities: [gpu]
+    working_dir: /workspace/DeepSpec
+    command: >
+      bash -lc "
+      python3 train.py
+        --config ${DSPARK_CONFIG:-config/dspark/dspark_deepseek_v41_flash_1214_private.py}
+        --opts data.target_cache_path=${CACHE_OUT_DIR:-/workspace/DeepSpec/artifacts/cache/dsv41_1214_shard_00}
+      "
+
+  dsv41-tap-server:
+    image: local/deepspec-dsv41:latest
+    container_name: deepspec-dsv41-tap-server
+    profiles: ["tap"]
+    ipc: host
+    shm_size: "256gb"
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    network_mode: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${TAP_GPUS:-0,1,2,3,4,5,6,7}
+      - CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+      - HF_TOKEN=${HF_TOKEN:-}
+      - TARGET_MODEL=${TARGET_MODEL:-deepseek-ai/DeepSeek-V4.1-Flash-1214}
+      - TAP_HOST=${TAP_HOST:-0.0.0.0}
+      - TAP_PORT=${TAP_PORT:-18200}
+    volumes: *common-volumes
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1", "2", "3", "4", "5", "6", "7"]
+              capabilities: [gpu]
+    working_dir: /workspace/DeepSpec
+    command: >
+      bash -lc "
+      python3 tools/deepseek_v41_dspark/scripts/tap_server_dsv41.py serve
+        --model \"$${TARGET_MODEL}\"
+        --host \"$${TAP_HOST}\"
+        --port \"$${TAP_PORT}\"
+      "
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import os,urllib.request; h=os.environ.get('TAP_CHECK_HOST','127.0.0.1'); p=os.environ.get('TAP_PORT','18200'); urllib.request.urlopen('ht'+'tp://'+h+':'+p+'/health', timeout=5)\""]
+      interval: 20s
+      timeout: 5s
+      retries: 45
+      start_period: 180s
+
+  deepspec-dsv41-online:
+    image: local/deepspec-dsv41:latest
+    container_name: deepspec-dsv41-online-trainer
+    profiles: ["online"]
+    ipc: host
+    shm_size: "128gb"
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    network_mode: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${TRAIN_GPUS:-0,1,2,3,4,5,6,7}
+      - CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+      - HF_TOKEN=${HF_TOKEN:-}
+      - TAP_NODE_HOST=${TAP_NODE_HOST:-127.0.0.1}
+      - TAP_PORT=${TAP_PORT:-18200}
+    volumes: *common-volumes
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1", "2", "3", "4", "5", "6", "7"]
+              capabilities: [gpu]
+    working_dir: /workspace/DeepSpec
+    command: >
+      bash -lc "
+      python3 train.py
+        --config ${DSPARK_CONFIG:-config/dspark/dspark_deepseek_v41_flash_1214_private.py}
+        --opts data.target_cache_path=None data.online_tap_host=\"$${TAP_NODE_HOST}\" data.online_tap_port=\"$${TAP_PORT}\"
+      "
+
+  deepspec-dsv41-qat:
+    image: local/deepspec-dsv41:latest
+    container_name: deepspec-dsv41-qat-lora
+    profiles: ["qat"]
+    ipc: host
+    shm_size: "128gb"
+    network_mode: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${QAT_GPUS:-0,1,2,3}
+      - CUDA_VISIBLE_DEVICES=0,1,2,3
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes: *common-volumes
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1", "2", "3"]
+              capabilities: [gpu]
+    working_dir: /workspace/DeepSpec
+    command: >
+      bash -lc "
+      python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py qat-lora
+        --checkpoint ${SRC_CKPT:-/root/checkpoints/deepspec/dspark_block5_deepseek_v41_flash_1214_private/step_latest/serving_dspark}
+        --target-model ${TARGET_MODEL:-deepseek-ai/DeepSeek-V4.1-Flash-1214}
+        --target-cache ${CACHE_OUT_DIR:-/workspace/DeepSpec/artifacts/cache/dsv41_1214_shard_00}
+        --mode w4a16
+        --epochs 1
+        --output-dir /workspace/DeepSpec/artifacts/checkpoints/dsv41_1214_dspark_qat_bf16
+      "
+
+  deepspec-dsv41-quant:
+    image: local/deepspec-dsv41:latest
+    container_name: deepspec-dsv41-quantizer
+    profiles: ["quant"]
+    ipc: host
+    shm_size: "64gb"
+    network_mode: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${QUANT_GPUS:-0,1}
+      - CUDA_VISIBLE_DEVICES=0,1
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes: *common-volumes
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1"]
+              capabilities: [gpu]
+    working_dir: /workspace/DeepSpec
+    command: >
+      bash -lc "
+      SRC=${SRC_CKPT:-/root/checkpoints/deepspec/dspark_block5_deepseek_v41_flash_1214_private/step_latest/serving_dspark} &&
+      python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py fp8
+        --checkpoint \"$${SRC}\"
+        --output-dir /workspace/DeepSpec/artifacts/checkpoints/dsv41_1214_dspark_fp8 &&
+      python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py nvfp4
+        --checkpoint \"${NVFP4_SRC_CKPT:-$${SRC}}\"
+        --output-dir /workspace/DeepSpec/artifacts/checkpoints/dsv41_1214_dspark_nvfp4_w4a16
+      "

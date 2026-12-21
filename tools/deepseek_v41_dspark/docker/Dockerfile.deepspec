@@ -1,0 +1,33 @@
+# Native DeepSpec Training, Evaluation, QAT-LoRA & BF16/FP8/NVFP4-MXFP4 Quantization Image
+# Target: DeepSeek-V4.1-Flash-1214 + 3-Stage DSpark (MoE-128 Top-3 & Compact Dense-MLA-RNN)
+FROM nvcr.io/nvidia/pytorch:25.03-py3
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TORCH_CUDA_ARCH_LIST="9.0;10.0;12.0" \
+    USE_TORCH=true \
+    TOKENIZERS_PARALLELISM=false
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        numactl \
+        libnuma-dev \
+        git \
+        jq \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /tmp/deepspec_requirements.txt
+RUN pip install -r /tmp/deepspec_requirements.txt && \
+    pip install --upgrade \
+        "safetensors>=0.5.2" \
+        "huggingface_hub[cli]>=0.29.0" \
+        "compressed-tensors>=0.9.3" \
+        "llmcompressor>=0.5.1" \
+        "nvidia-modelopt[torch]>=0.25.0" \
+        "prettytable>=3.10.0" \
+        "matplotlib>=3.9.0" \
+        "tensorboard>=2.18.0" \
+        "aiohttp>=3.10.0"
+
+WORKDIR /workspace/DeepSpec

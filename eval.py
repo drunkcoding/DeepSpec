@@ -3,14 +3,22 @@ import argparse
 import json
 import torch
 from transformers import AutoConfig
+from deepspec.modeling.dspark.deepseek_v41 import DeepSeekV41DSparkConfig
 from deepspec.eval.dflash2 import Qwen3DFlash2Evaluator
-from deepspec.eval.dspark import Gemma4DSparkEvaluator, Qwen3DSparkEvaluator
+from deepspec.eval.dspark import (
+    DeepSeekV41DSparkEvaluator,
+    Gemma4DSparkEvaluator,
+    Qwen3DSparkEvaluator,
+)
 from deepspec.eval.eagle3 import Gemma4Eagle3Evaluator, Qwen3Eagle3Evaluator
 from deepspec.utils import CustomJSONEncoder
+
+AutoConfig.register("deepseek_v41_dspark", DeepSeekV41DSparkConfig)
 
 EVALUATORS = {
     "Qwen3DFlash2Model": Qwen3DFlash2Evaluator,
     "DFlash2DraftModel": Qwen3DFlash2Evaluator,
+    "DeepSeekV41DSparkModel": DeepSeekV41DSparkEvaluator,
     "Qwen3DSparkModel": Qwen3DSparkEvaluator,
     "Gemma4DSparkModel": Gemma4DSparkEvaluator,
     "Qwen3Eagle3Model": Qwen3Eagle3Evaluator,
@@ -21,7 +29,7 @@ EVALUATORS = {
 TASKS = [
     ("gsm8k", 500),
     ("math500", 500),
-    ("aime25",30),
+    ("aime25", 30),
     ("humaneval", 164),
     ("mbpp", 256),
     ("livecodebench", 500),
@@ -30,16 +38,17 @@ TASKS = [
     ("arena-hard-v2", 500),
 ]
 
+
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--target_name_or_path", type=str, required=True)
-    parser.add_argument("--draft_name_or_path",type=str,required=True)
+    parser.add_argument("--draft_name_or_path", type=str, required=True)
     parser.add_argument("--max-new-tokens", type=int, default=2048)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument(
         "--enable-thinking",
         action="store_true",
-        help="Enable thinking mode (`enable_thinking=True`) when rendering evaluation prompts (recommended for Qwen4).",
+        help="Enable thinking mode (`enable_thinking=True`) when rendering evaluation prompts (recommended for Qwen4 & DeepSeek-V4.1-Flash-1214).",
     )
     parser.add_argument(
         "--confidence-threshold",
@@ -48,7 +57,7 @@ def parse_args():
         help=("Confidence-head early-stop threshold. Confidence calibration metrics are collected only when this is 0.0."),
     )
     parser.add_argument("--tensorboard-dir", type=str, default=None)
-    parser.add_argument("--step", type=int, default=None,help=("step for tensorboard logging"),)
+    parser.add_argument("--step", type=int, default=None, help=("step for tensorboard logging"))
     parser.add_argument("--seed", type=int, default=980406)
     args = parser.parse_args()
     args.tasks = list(TASKS)
@@ -58,11 +67,12 @@ def parse_args():
 def main(local_rank: int, args):
     if local_rank == 0:
         print(json.dumps(args, indent=4, cls=CustomJSONEncoder), flush=True)
-    draft_config = AutoConfig.from_pretrained(args.draft_name_or_path)
+    draft_config = AutoConfig.from_pretrained(args.draft_name_or_path, trust_remote_code=True)
     evaluator_cls = EVALUATORS[draft_config.architectures[0]]
     evaluator = evaluator_cls(local_rank, args)
     evaluator.evaluate()
     evaluator.clean_up()
+
 
 if __name__ == "__main__":
     args = parse_args()

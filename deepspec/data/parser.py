@@ -60,6 +60,16 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
+TEMPLATE_REGISTRY.register(
+    "deepseek_v41",
+    ChatTemplate(
+        assistant_header="<\uff5cAssistant\uff5c>",
+        user_header="<\uff5cUser\uff5c>",
+        system_prompt=None,
+        end_of_turn_token="<\uff5cend\u2581of\u2581sentence\uff5c>",
+    ),
+)
+
 
 class GeneralParser:
     def __init__(self, tokenizer, chat_template):

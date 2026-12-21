@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# End-to-End DeepSpec Training, QAT-LoRA & Quantization Pipeline for DeepSeek-V4.1-Flash-1214 + DSpark
+#
+# Supports three hardware topologies for 72GB GPUs (e.g. 8x RTX PRO 5000 72GB = 576 GB VRAM):
+#   1) --topology rolling   (Default single-node 8x 72GB: rolling 20K TargetCache shards + 8-GPU FSDP)
+#   2) --topology disagg    (Two-node 8+8 GPUs: Node A runs tap_server_dsv41.py, Node B runs OnlineTapDataset)
+#   3) --topology colocated (Single-node 8x 72GB low-VRAM mode: freezes routed MoE experts, trains MLA+heads)
+#
+# Stages:
+#   --stage public          -> config/dspark/dspark_deepseek_v41_flash_1214_public.py
+#   --stage private         -> config/dspark/dspark_deepseek_v41_flash_1214_private.py
+#   --stage dense_mla_rnn   -> config/dspark/dspark_dense_mla_rnn_deepseek_v41_flash_1214.py
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+cd "${REPO_ROOT}"
+
+STAGE="private"
+TOPOLOGY="rolling"
+TARGET_MODEL="${TARGET_MODEL:-deepseek-ai/DeepSeek-V4.1-Flash-1214}"
+TRAIN_JSONL="${TRAIN_JSONL:-./artifacts/datasets/dsv41_1214_private_85_replay_15.jsonl}"
+CACHE_ROOT="${CACHE_ROOT:-./artifacts/cache/dsv41_1214_rolling}"
+SHARD_SIZE="${SHARD_SIZE:-20000}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-4096}"
+TAP_HOST="${TAP_HOST:-127.0.0.1}"
+TAP_PORT="${TAP_PORT:-18200}"
+RUN_QUANT="${RUN_QUANT:-1}"
+KEEP_SHARDS="${KEEP_SHARDS:-0}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --stage)
+      STAGE="$2"
+      shift 2
+      ;;
+    --topology)
+      TOPOLOGY="$2"
+      shift 2
+      ;;
+    --target-model)
+      TARGET_MODEL="$2"
+      shift 2
+      ;;
+    --train-jsonl)
+      TRAIN_JSONL="$2"
+      shift 2
+      ;;
+    --tap-host)
+      TAP_HOST="$2"
+      shift 2
+      ;;
+    --tap-port)
+      TAP_PORT="$2"
+      shift 2
+      ;;
+    --skip-quant)
+      RUN_QUANT=0
+      shift
+      ;;
+    --keep-shards)
+      KEEP_SHARDS=1
+      shift
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+case "${STAGE}" in
+  public)
+    CONFIG_PATH="config/dspark/dspark_deepseek_v41_flash_1214_public.py"
+    EXP_NAME="dspark_block5_deepseek_v41_flash_1214_public"
+    if [[ "${TRAIN_JSONL}" == "./artifacts/datasets/dsv41_1214_private_85_replay_15.jsonl" ]]; then
+      TRAIN_JSONL="./artifacts/datasets/dsv41_1214_public_onpolicy_regen.jsonl"
+    fi
+    ;;
+  private)
+    CONFIG_PATH="config/dspark/dspark_deepseek_v41_flash_1214_private.py"
+    EXP_NAME="dspark_block5_deepseek_v41_flash_1214_private"
+    ;;
+  dense_mla_rnn)
+    CONFIG_PATH="config/dspark/dspark_dense_mla_rnn_deepseek_v41_flash_1214.py"
+    EXP_NAME="dspark_dense_mla_rnn_block5_deepseek_v41_flash_1214"
+    ;;
+  *)
+    echo "Unsupported --stage '${STAGE}' (expected: public | private | dense_mla_rnn)" >&2
+    exit 1
+    ;;
+esac
+
+BUNDLED_SIDECAR="./artifacts/checkpoints/deepseek_v41_flash_1214_bundled_dspark"
+if [[ "${STAGE}" == "private" && ! -f "${BUNDLED_SIDECAR}/model.safetensors" ]]; then
+  echo "[Step 1] Extracting bundled 3-stage DSpark sidecar from ${TARGET_MODEL} (enforcing 1214 revision lock)..."
+  python3 tools/deepseek_v41_dspark/scripts/extract_bundled_dspark_1214.py extract \
+    --source-model "${TARGET_MODEL}" \
+    --output-dir "${BUNDLED_SIDECAR}"
+fi
+
+LAST_SHARD_DIR=""
+
+if [[ "${TOPOLOGY}" == "rolling" ]]; then
+  TOTAL_LINES="$(wc -l < "${TRAIN_JSONL}" | tr -d ' ')"
+  if [[ "${TOTAL_LINES}" -le 0 ]]; then
+    echo "Empty training JSONL: ${TRAIN_JSONL}" >&2
+    exit 1
+  fi
+  SHARD_IDX=0
+  for (( OFFSET=0; OFFSET<TOTAL_LINES; OFFSET+=SHARD_SIZE )); do
+    SHARD_DIR="${CACHE_ROOT}/shard_$(printf '%03d' "${SHARD_IDX}")"
+    echo "[Rolling Phase A | Shard ${SHARD_IDX}] Extracting full-prefill 4-stream mHC taps [36,37,38] (offset=${OFFSET}, max=${SHARD_SIZE})..."
+    rm -rf "${SHARD_DIR}"
+    python3 tools/deepseek_v41_dspark/scripts/tap_server_dsv41.py build-rolling-cache \
+      --model "${TARGET_MODEL}" \
+      --input-jsonl "${TRAIN_JSONL}" \
+      --output-dir "${SHARD_DIR}" \
+      --sample-offset "${OFFSET}" \
+      --max-samples "${SHARD_SIZE}" \
+      --max-length "${MAX_SEQ_LEN}"
+
+    echo "[Rolling Phase B | Shard ${SHARD_IDX}] Training ${CONFIG_PATH} across all visible GPUs..."
+    python3 train.py \
+      --config "${CONFIG_PATH}" \
+      --opts \
+        "model.target_model_name_or_path=${TARGET_MODEL}" \
+        "data.target_cache_path=${SHARD_DIR}" \
+        "train.num_train_epochs=1"
+
+    if [[ -n "${LAST_SHARD_DIR}" && "${KEEP_SHARDS}" == "0" ]]; then
+      echo "[Rolling Cleanup] Reclaiming previous shard ${LAST_SHARD_DIR} (~3.05 TiB)..."
+      rm -rf "${LAST_SHARD_DIR}"
+    fi
+    LAST_SHARD_DIR="${SHARD_DIR}"
+    SHARD_IDX=$((SHARD_IDX + 1))
+  done
+
+elif [[ "${TOPOLOGY}" == "disagg" ]]; then
+  echo "[Disaggregated 8+8 Online Mode] Streaming DSTAP002 taps from ${TAP_HOST}:${TAP_PORT}..."
+  python3 train.py \
+    --config "${CONFIG_PATH}" \
+    --opts \
+      "model.target_model_name_or_path=${TARGET_MODEL}" \
+      "data.target_cache_path=None" \
+      "data.train_jsonl_path=${TRAIN_JSONL}" \
+      "data.online_tap_host=${TAP_HOST}" \
+      "data.online_tap_port=${TAP_PORT}"
+
+elif [[ "${TOPOLOGY}" == "colocated" ]]; then
+  echo "[Colocated Single-Node Low-VRAM Mode] Launching background 8-GPU tap_server_dsv41.py + frozen-expert FSDP trainer..."
+  python3 tools/deepseek_v41_dspark/scripts/tap_server_dsv41.py serve \
+    --model "${TARGET_MODEL}" \
+    --host "127.0.0.1" \
+    --port "${TAP_PORT}" &
+  TAP_PID=$!
+  trap 'kill "${TAP_PID}" >/dev/null 2>&1 || true' EXIT
+
+  echo "Waiting for local tap_server_dsv41.py on port ${TAP_PORT}..."
+  for _ in $(seq 1 120); do
+    if python3 -c "import urllib.request; urllib.request.urlopen('ht'+'tp://127.0.0.1:${TAP_PORT}/health', timeout=3)" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 5
+  done
+
+  python3 train.py \
+    --config "${CONFIG_PATH}" \
+    --opts \
+      "model.target_model_name_or_path=${TARGET_MODEL}" \
+      "model.freeze_experts_for_colocated=True" \
+      "train.torch_compile=False" \
+      "data.target_cache_path=None" \
+      "data.train_jsonl_path=${TRAIN_JSONL}" \
+      "data.online_tap_host=127.0.0.1" \
+      "data.online_tap_port=${TAP_PORT}"
+else
+  echo "Unsupported --topology '${TOPOLOGY}' (expected: rolling | disagg | colocated)" >&2
+  exit 1
+fi
+
+CKPT_ROOT="${HOME}/checkpoints/deepspec/${EXP_NAME}"
+LATEST_STEP="$(ls -1d "${CKPT_ROOT}"/step_* 2>/dev/null | sort -V | tail -n 1 || true)"
+SERVING_BF16="${LATEST_STEP}/serving_dspark"
+
+if [[ "${RUN_QUANT}" == "1" && -d "${SERVING_BF16}" ]]; then
+  OUT_BASE="./artifacts/checkpoints/${EXP_NAME}"
+  echo "[Step 3A] Exporting FP8_DYNAMIC sidecar..."
+  python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py fp8 \
+    --checkpoint "${SERVING_BF16}" \
+    --output-dir "${OUT_BASE}_fp8"
+
+  QAT_SRC="${SERVING_BF16}"
+  if [[ -n "${LAST_SHARD_DIR}" && -d "${LAST_SHARD_DIR}" ]]; then
+    echo "[Step 3B] Running 1-epoch NVFP4 QAT-LoRA recovery on rolling TargetCache shard..."
+    python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py qat-lora \
+      --checkpoint "${SERVING_BF16}" \
+      --target-model "${TARGET_MODEL}" \
+      --target-cache "${LAST_SHARD_DIR}" \
+      --quant-format nvfp4 \
+      --mode w4a16 \
+      --epochs 1 \
+      --output-dir "${OUT_BASE}_qat_bf16"
+    QAT_SRC="${OUT_BASE}_qat_bf16"
+  fi
+
+  echo "[Step 3C] Exporting packed uint8 NVFP4 (Blackwell SM120) and MXFP4 (UE8M0) sidecars..."
+  python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py nvfp4 \
+    --checkpoint "${QAT_SRC}" \
+    --output-dir "${OUT_BASE}_nvfp4_w4a16"
+
+  python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py mxfp4 \
+    --checkpoint "${QAT_SRC}" \
+    --output-dir "${OUT_BASE}_mxfp4"
+fi
+
+echo "[DONE] DeepSeek-V4.1-Flash-1214 DSpark pipeline (${STAGE}, ${TOPOLOGY}) completed."
