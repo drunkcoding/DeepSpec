@@ -252,6 +252,16 @@ class Qwen3DFlash2Evaluator(BaseEvaluator):
                 )
         self.report_results()
 
+    def log_tensorboard(self) -> None:
+        super().log_tensorboard()
+        if self.confidence_head_recorder is not None:
+            self.confidence_head_recorder.log_tensorboard()
+
+    def print_results(self) -> None:
+        super().print_results()
+        if self.confidence_head_recorder is not None:
+            self.confidence_head_recorder.print_results()
+
 
 __all__ = [
     "DFlash2DraftProposal",

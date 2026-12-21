@@ -343,6 +343,7 @@ class Qwen3DFlash2Model(Qwen3PreTrainedModel):
         self.candidate_selector = build_candidate_selector(config)
 
         self.enable_confidence_head = bool(getattr(config, "enable_confidence_head", False))
+        self.confidence_stop_gradient = bool(getattr(config, "confidence_stop_gradient", True))
         self.confidence_head: Optional[AcceptRatePredictor] = None
         if self.enable_confidence_head:
             self.confidence_head = AcceptRatePredictor(
@@ -355,6 +356,7 @@ class Qwen3DFlash2Model(Qwen3PreTrainedModel):
             layer.attention_conv.reset_parameters()
             layer.mlp_conv.reset_parameters()
         self.candidate_selector.reset_parameters()
+        self.candidate_selector.reset_hybrid_parameters()
 
     def initialize_embeddings_and_head(
         self,
@@ -541,7 +543,7 @@ class Qwen3DFlash2Model(Qwen3PreTrainedModel):
         prev_token_ids = torch.cat([anchor_token_ids.unsqueeze(-1), target_ids[:, :, :-1]], dim=-1)
 
         unary_logits = self.compute_logits(proposal_hidden)
-        selector_scores, candidate_ids = self.candidate_selector.forward_train(
+        selector_scores, candidate_ids, selector_ctx = self.candidate_selector.forward_train(
             unary_logits=unary_logits,
             hidden_states=proposal_hidden,
             prev_token_ids=prev_token_ids,
@@ -550,11 +552,10 @@ class Qwen3DFlash2Model(Qwen3PreTrainedModel):
 
         confidence_pred = None
         if self.confidence_head is not None:
-            prev_emb = self.candidate_selector.predecessor_codebook(prev_token_ids.long()).to(
-                proposal_hidden.dtype
-            )
+            conf_h = proposal_hidden.detach() if self.confidence_stop_gradient else proposal_hidden
+            conf_ctx = selector_ctx.detach() if self.confidence_stop_gradient else selector_ctx
             confidence_pred = self.confidence_head(
-                torch.cat([proposal_hidden, prev_emb], dim=-1)
+                torch.cat([conf_h, conf_ctx.to(conf_h.dtype)], dim=-1)
             ).float()
 
         return DFlash2ForwardOutput(
@@ -600,7 +601,7 @@ class Qwen3DFlash2Model(Qwen3PreTrainedModel):
 
         prop_hidden = block_hidden[:, 1:, :]  # [B, block_size - 1, H]
         unary_logits = self.compute_logits(prop_hidden, output_head=output_head)
-        selected_tokens, draft_probs = self.candidate_selector.select_block(
+        selected_tokens, draft_probs, selector_ctx = self.candidate_selector.select_block(
             unary_logits=unary_logits,
             hidden_states=prop_hidden,
             anchor_ids=draft_input_ids[:, 0],
@@ -609,9 +610,9 @@ class Qwen3DFlash2Model(Qwen3PreTrainedModel):
 
         conf_logits = None
         if self.confidence_head is not None:
-            prev_ids = torch.cat([draft_input_ids[:, :1], selected_tokens[:, :-1]], dim=1)
-            prev_emb = self.candidate_selector.predecessor_codebook(prev_ids.long()).to(prop_hidden.dtype)
-            conf_logits = self.confidence_head(torch.cat([prop_hidden, prev_emb], dim=-1)).float()
+            conf_logits = self.confidence_head(
+                torch.cat([prop_hidden, selector_ctx.to(prop_hidden.dtype)], dim=-1)
+            ).float()
 
         return selected_tokens, draft_probs, conf_logits
 

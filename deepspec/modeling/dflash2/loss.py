@@ -183,8 +183,11 @@ def compute_dflash2_loss(
     else:
         raise ValueError(f"Unsupported selector_miss_policy: {selector_miss_policy!r}")
 
-    # 5) Optional DeepSpec Confidence Head BCE
+    # 5) Optional DeepSpec Confidence Head BCE + Calibration Diagnostics
     has_conf = outputs.confidence_pred is not None and confidence_head_alpha > 0.0
+    conf_abs_err_num = zero
+    conf_bias_num = zero
+    conf_cumprod_bias_num = zero
     if has_conf:
         if accept_rate_3d is None:
             raise ValueError("aligned_target_logits required when confidence head is enabled")
@@ -198,6 +201,15 @@ def compute_dflash2_loss(
         )
         conf_num = conf_err.sum()
         conf_den = ce_den
+        with torch.no_grad():
+            conf_probs = outputs.confidence_pred.float().sigmoid()
+            raw_diff = conf_probs - accept_rate_3d
+            conf_abs_err_num = (raw_diff.abs() * weight_mask).sum()
+            conf_bias_num = (raw_diff * weight_mask).sum()
+            v_mask = eval_mask.to(torch.float32)
+            pred_prefix = (conf_probs * v_mask).cumprod(dim=-1)
+            tgt_prefix = (accept_rate_3d * v_mask).cumprod(dim=-1)
+            conf_cumprod_bias_num = ((pred_prefix - tgt_prefix) * weight_mask).sum()
     else:
         conf_num = (
             outputs.confidence_pred.float().sum() * 0.0
@@ -218,6 +230,11 @@ def compute_dflash2_loss(
         add_metric("unary_top1_acc", unary_top1_hits, den=valid_tok_count, tag="train")
         add_metric("unary_topK_recall", topk_hits, den=valid_tok_count, tag="train")
         add_metric("selector_top1_acc", sel_top1_hits, den=valid_tok_count, tag="train")
+
+        if has_conf:
+            add_metric("confidence_abs_error", conf_abs_err_num, den=conf_den, tag="train")
+            add_metric("confidence_bias", conf_bias_num, den=conf_den, tag="train")
+            add_metric("confidence_cumprod_bias", conf_cumprod_bias_num, den=conf_den, tag="train")
 
         if accept_rate_3d is not None:
             pos_totals = valid_f.sum(dim=(0, 1))

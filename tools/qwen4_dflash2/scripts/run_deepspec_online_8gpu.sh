@@ -43,11 +43,17 @@ done
 if [[ "${STAGE}" == "public" ]]; then
   CONFIG_PATH="${REPO_ROOT}/config/dflash2/dflash2_qwen4_35b_a3b_public.py"
   TRAIN_JSONL="${PUBLIC_JSONL:-${REPO_ROOT}/artifacts/datasets/qwen4_public_onpolicy_regen.jsonl}"
+  EXP_NAME="dflash2_block8_qwen4_35b_a3b_public"
 elif [[ "${STAGE}" == "private" ]]; then
   CONFIG_PATH="${REPO_ROOT}/config/dflash2/dflash2_qwen4_35b_a3b_private.py"
   TRAIN_JSONL="${PRIVATE_BLENDED_JSONL:-${REPO_ROOT}/artifacts/datasets/qwen4_private_85_replay_15.jsonl}"
+  EXP_NAME="dflash2_block8_qwen4_35b_a3b_private"
+elif [[ "${STAGE}" == "rnn_conf" ]]; then
+  CONFIG_PATH="${REPO_ROOT}/config/dflash2/dflash2_rnn_conf_qwen4_35b_a3b.py"
+  TRAIN_JSONL="${PUBLIC_JSONL:-${REPO_ROOT}/artifacts/datasets/qwen4_public_onpolicy_regen.jsonl}"
+  EXP_NAME="dflash2_rnn_conf_block8_qwen4_35b_a3b"
 else
-  echo "[ERROR] --stage must be 'public' or 'private' (got '${STAGE}')" >&2
+  echo "[ERROR] --stage must be 'public', 'private', or 'rnn_conf' (got '${STAGE}')" >&2
   exit 1
 fi
 
@@ -100,14 +106,15 @@ CUDA_VISIBLE_DEVICES="${TRAIN_GPUS}" python3 train.py \
   --opts "data.online_tap_port=${TAP_PORT}" \
   "${EXTRA_OPTS[@]+"${EXTRA_OPTS[@]}"}"
 
-EXP_NAME="dflash2_block8_qwen4_35b_a3b_${STAGE}"
 SERVING_EXPORT="${HOME}/checkpoints/deepspec/${EXP_NAME}/step_latest/serving_dflash2"
-if [[ -d "${SERVING_EXPORT}" ]]; then
+if [[ "${STAGE}" != "rnn_conf" && -d "${SERVING_EXPORT}" ]]; then
   echo "=== [3/3] Verifying exported 81-tensor serving checkpoint (${SERVING_EXPORT}) ==="
   python3 "${SCRIPT_DIR}/verify_taps_and_sanitize.py" sanitize \
     --src-dir "${SERVING_EXPORT}" \
     --dst-dir "${SERVING_EXPORT}" \
     --verify-reload
+elif [[ -d "${SERVING_EXPORT}" ]]; then
+  echo "=== [3/3] Exported 86-tensor DFlash2-RNN-Conf checkpoint ready at: ${SERVING_EXPORT} ==="
 fi
 
 echo "[DONE] DeepSpec online DFlash2 training complete!"

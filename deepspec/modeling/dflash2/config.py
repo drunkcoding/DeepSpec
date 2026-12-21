@@ -97,6 +97,7 @@ def build_dflash2_draft_config(target_config, model_args) -> Qwen3Config:
     draft_config.selector_top_k = int(_get(model_args, "selector_top_k", 16))
     draft_config.selector_type = str(_get(model_args, "selector_type", "standard"))
     draft_config.enable_confidence_head = enable_confidence_head
+    draft_config.confidence_stop_gradient = bool(_get(model_args, "confidence_stop_gradient", True))
     return copy.deepcopy(draft_config)
 
 

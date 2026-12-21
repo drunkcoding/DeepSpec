@@ -310,8 +310,24 @@ class Qwen3DFlash2Trainer(BaseTrainer):
                 dtype=self.precision_dtype,
                 ignore_mismatched_sizes=False,
             )
+            # Ensure newly added residual RNN projection stays exact 0 at step 0 on warm-start
+            draft_model.candidate_selector.reset_hybrid_parameters()
         else:
             draft_model = Qwen3DFlash2Model(draft_config)
+
+        if bool(model_args.get("freeze_backbone_for_ablation", False)):
+            print_on_local_main(
+                "Freezing DFlash2 backbone + unary projection; training only RNNTopKSelector & ConfidenceHead..."
+            )
+            for name, param in draft_model.named_parameters():
+                is_hybrid_head = name.startswith(
+                    (
+                        "candidate_selector.joint_proj.",
+                        "candidate_selector.rnn_out_proj.",
+                        "confidence_head.",
+                    )
+                )
+                param.requires_grad_(is_hybrid_head)
         return draft_model
 
     def build_models(self):
