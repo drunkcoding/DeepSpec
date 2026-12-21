@@ -2,19 +2,19 @@
 """
 BF16 -> FP8_DYNAMIC -> 1-Epoch NVFP4/MXFP4 QAT-LoRA -> NVFP4 & MXFP4 Exporter for `DeepSeekV41DSparkModel`.
 
-Supports BOTH `DeepSeekV41DSparkModel` architectures in `DeepSpec`:
-1. Native 3-stage MoE-128 Top-3 + MLA-SWA-128 (`ffn_type="moe"` -> `1,173` whitelisted linears:
-   `12` MLA projections + `1,152` routed expert projections + `9` shared expert projections).
-2. High-concurrency Dense-MLA (`ffn_type="dense"` -> `21` whitelisted linears:
-   `12` MLA projections + `9` dense SwiGLU projections).
+Supports BOTH `DeepSeekV41DSparkModel` (`512`-row `mtp.0..2` ABI) architectures in `DeepSpec`:
+1. Native 3-stage MoE-128 Top-3 + 512-row MLA-SWA-128 (`ffn_type="moe"` -> `1,176` whitelisted linears:
+   `15` MLA projections [`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`] + `1,152` routed expert projections + `9` shared expert projections).
+2. High-concurrency Dense-MLA (`ffn_type="dense"` -> `24` whitelisted linears:
+   `15` MLA projections + `9` dense SwiGLU projections [`w1`, `w2`, `w3`]).
 
-Strict BF16 Exclusion Policy (Never Quantized):
-- `fc.weight` (`15360 -> 5120` 3-layer mHC tap fusion)
-- `layers.*.mlp.gate.weight` & `e_score_correction_bias` (128-expert router logits & load-balance bias)
-- `markov_head.*` (`w1`, `w2`, `gate_proj`, `joint_proj`, `out_proj` — rank-256 semi-autoregressive head)
-- `confidence_head.*` (`AcceptRatePredictor` — prefix probability early-stopping calibration)
-- `layers.*.self_attn.o_group_weight` & all `DeepSeekRMSNorm` weights (`input_layernorm`,
-  `post_attention_layernorm`, `q_a_layernorm`, `kv_a_layernorm`, `hidden_norm`, `norm`).
+Strict BF16 / FP32 Exclusion Policy (Never Quantized):
+- `main_proj.weight` (`15360 -> 5120` 3-layer mHC tap fusion)
+- `layers.*.ffn.gate.weight` (BF16) & `bias` / `bias_vl` (FP32) (128-expert router logits & load-balance bias)
+- `layers.*.hc_{attn,ffn}.{fn,base,scale}` & `layers.*.attn.attn_sink` (preserved strictly in FP32)
+- `markov_head.*` (rank-256 semi-autoregressive head)
+- `confidence_head.*` (`SingleLinearAcceptPredictor` / `AcceptRatePredictor` — prefix probability early-stopping calibration)
+- All `DeepSeekRMSNorm` weights (`attn_norm`, `ffn_norm`, `q_norm`, `kv_norm`, `main_norm`, `norm`).
 
 Includes explicit `uint8` packed tensor verification guarding against `Model-Optimizer#868`.
 """
@@ -46,14 +46,18 @@ from deepspec.modeling.dspark.deepseek_v41 import (  # noqa: E402
 from deepspec.modeling.dspark.loss import compute_dspark_loss  # noqa: E402
 
 
-# Strict regex whitelist for MLA and FFN/Expert Linear modules (excludes router `mlp.gate`, `fc`, `markov_head`, `confidence_head`)
+# Strict regex whitelist for 512-row MLA and FFN/Expert Linear modules (excludes router `ffn.gate`, `main_proj`, `markov_head`, `confidence_head`)
 DSV41_WHITELIST_LINEAR_RE = re.compile(
     r"^layers\.\d+\.(?:"
-    r"self_attn\.(?:q_a_proj|q_b_proj|kv_a_proj_with_mqa|o_b_proj)|"
-    r"mlp\.(?:gate_proj|up_proj|down_proj)|"
-    r"mlp\.shared_experts\.(?:gate_proj|up_proj|down_proj)|"
-    r"mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)"
+    r"attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b)|"
+    r"ffn\.(?:w1|w2|w3)|"
+    r"ffn\.shared_experts\.(?:w1|w2|w3)|"
+    r"ffn\.experts\.\d+\.(?:w1|w2|w3)"
     r")$"
+)
+
+FP32_EXACT_KEY_RE = re.compile(
+    r"^(?:layers\.\d+\.(?:hc_(?:attn|ffn)\.(?:fn|base|scale)|attn\.attn_sink|ffn\.gate\.bias(?:_vl)?))$"
 )
 
 E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -65,7 +69,7 @@ MXFP4_BLOCK_SIZE = 32
 
 def expected_whitelisted_linear_count(cfg: DeepSeekV41DSparkConfig) -> int:
     n_layers = int(cfg.num_hidden_layers)
-    mla_per_layer = 4  # q_a_proj, q_b_proj, kv_a_proj_with_mqa, o_b_proj
+    mla_per_layer = 5  # wq_a, wq_b, wkv, wo_a, wo_b
     if cfg.ffn_type == "moe":
         shared = 3 if int(cfg.num_shared_experts) > 0 else 0
         routed = 3 * int(cfg.num_routed_experts)
@@ -93,9 +97,9 @@ def audit_model_whitelist(model: DeepSeekV41DSparkModel) -> dict[str, list[str]]
             f"Whitelist count mismatch for ffn_type={model.config.ffn_type!r}: "
             f"got {len(whitelisted)}, expected {expected}"
         )
-    for sensitive_prefix in ("fc", "markov_head", "confidence_head"):
+    for sensitive_prefix in ("main_proj", "fc", "markov_head", "confidence_head"):
         for w_name in whitelisted:
-            if w_name.startswith(sensitive_prefix) or w_name.endswith(".mlp.gate"):
+            if w_name.startswith(sensitive_prefix) or w_name.endswith(".ffn.gate"):
                 raise AssertionError(f"Sensitive module `{w_name}` leaked into quantization whitelist!")
     return {
         "whitelisted_linears": sorted(whitelisted),
@@ -109,7 +113,11 @@ def strip_serving_sidecar_state_dict(model: DeepSeekV41DSparkModel) -> dict[str,
         name = k[len("_orig_mod.") :] if k.startswith("_orig_mod.") else k
         if name.startswith(("embed_tokens.", "lm_head.", "rotary_emb.")):
             continue
-        clean[name] = v.detach().cpu().contiguous()
+        t = v.detach().cpu()
+        if FP32_EXACT_KEY_RE.match(name):
+            clean[name] = t.to(torch.float32).contiguous()
+        else:
+            clean[name] = t.contiguous()
     return clean
 
 
@@ -267,7 +275,11 @@ def pack_e2m1_nibbles_uint8(signed_vals: torch.Tensor) -> torch.Tensor:
     """Pack `[..., K]` quantized E2M1 grid values (`{-6..-0.5, 0, +0.5..+6}`) into `[..., K//2]` `uint8`."""
     grid = torch.tensor(E2M1_LEVELS, device=signed_vals.device, dtype=torch.float32)
     mag_idx = torch.argmin((signed_vals.abs().unsqueeze(-1) - grid).abs(), dim=-1).to(torch.uint8)
-    sign_bit = torch.where(signed_vals < 0, torch.tensor(8, device=signed_vals.device, dtype=torch.uint8), torch.tensor(0, device=signed_vals.device, dtype=torch.uint8))
+    sign_bit = torch.where(
+        signed_vals < 0,
+        torch.tensor(8, device=signed_vals.device, dtype=torch.uint8),
+        torch.tensor(0, device=signed_vals.device, dtype=torch.uint8),
+    )
     nibbles = (sign_bit | mag_idx).reshape(*signed_vals.shape[:-1], signed_vals.shape[-1] // 2, 2)
     packed = (nibbles[..., 0] & 0x0F) | ((nibbles[..., 1] & 0x0F) << 4)
     return packed.to(torch.uint8).contiguous()
@@ -349,8 +361,10 @@ def export_quantized_dspark(
             else:
                 raise ValueError(f"Unsupported quantization format: {fmt!r}")
             quant_count += 1
+        elif FP32_EXACT_KEY_RE.match(key):
+            quant_sd[key] = val.to(torch.float32).contiguous()
         else:
-            quant_sd[key] = val.to(torch.bfloat16) if val.is_floating_point() else val
+            quant_sd[key] = val.to(torch.bfloat16).contiguous() if val.is_floating_point() else val
 
     assert quant_count == len(whitelist_set)
     if fmt in ("nvfp4", "mxfp4"):
@@ -377,9 +391,10 @@ def export_quantized_dspark(
     ignore_list = [
         "lm_head",
         "embed_tokens",
-        "fc",
-        "re:.*mlp\\.gate$",
-        "re:.*self_attn\\.o_group_weight$",
+        "main_proj",
+        "re:.*ffn\\.gate$",
+        "re:.*hc_(?:attn|ffn)\\..*",
+        "re:.*attn\\.attn_sink$",
         "re:^markov_head\\..*",
         "re:^confidence_head\\..*",
     ]
@@ -394,7 +409,9 @@ def export_quantized_dspark(
             "target_revision_lock": "deepseek-v4.1-flash-1214",
             "quantization_config": {
                 "quant_method": "compressed-tensors" if fmt != "mxfp4" else "mxfp4",
-                "format": "float-quantized" if fmt == "fp8" else ("nvfp4-pack-quantized" if fmt == "nvfp4" else "mxfp4_e2m1_ue8m0"),
+                "format": "float-quantized"
+                if fmt == "fp8"
+                else ("nvfp4-pack-quantized" if fmt == "nvfp4" else "mxfp4_e2m1_ue8m0"),
                 "group_size": None if fmt == "fp8" else (16 if fmt == "nvfp4" else 32),
                 "ignore": ignore_list,
                 "whitelisted_linear_count": quant_count,
@@ -451,11 +468,10 @@ def cmd_qat_lora(args: argparse.Namespace) -> None:
     from deepspec.trainer.dflash2_trainer import load_target_embed_and_head_fast
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    attn_impl = "flex_attention" if torch.cuda.is_available() else "sdpa"
     draft = DeepSeekV41DSparkModel.from_pretrained(
         args.checkpoint,
         dtype=torch.bfloat16,
-        attn_implementation=attn_impl,
+        attn_implementation="sdpa",
     ).to(device)
     draft.num_anchors = int(args.anchors_per_seq)
 
@@ -495,6 +511,7 @@ def cmd_qat_lora(args: argparse.Namespace) -> None:
         else 0.1 + 0.45 * (1.0 + math.cos(math.pi * min((s - warmup_steps) / max(1, total_steps - warmup_steps), 1.0))),
     )
 
+    loss_gamma = 5.5 if int(draft.config.block_size) >= 8 else 4.0
     draft.train()
     opt.zero_grad(set_to_none=True)
     step = 0
@@ -517,7 +534,7 @@ def cmd_qat_lora(args: argparse.Namespace) -> None:
             )
             loss = compute_dspark_loss(
                 outputs=out,
-                loss_decay_gamma=4.0,
+                loss_decay_gamma=loss_gamma,
                 ce_loss_alpha=0.1,
                 l1_loss_alpha=0.9,
                 confidence_head_alpha=1.0,
@@ -564,16 +581,16 @@ def cmd_self_test(_: argparse.Namespace) -> None:
     import tempfile
 
     torch.manual_seed(42)
-    # 1. Verify exact 1,173-linear whitelist on full MoE config and 21-linear whitelist on Dense config
+    # 1. Verify exact 1,176-linear whitelist on full MoE config and 24-linear whitelist on Dense config
     with torch.device("meta"):
         full_moe = DeepSeekV41DSparkModel(DeepSeekV41DSparkConfig(ffn_type="moe"))
         full_dense = DeepSeekV41DSparkModel(DeepSeekV41DSparkConfig(ffn_type="dense"))
     moe_audit = audit_model_whitelist(full_moe)
     dense_audit = audit_model_whitelist(full_dense)
-    assert len(moe_audit["whitelisted_linears"]) == 1173
-    assert len(dense_audit["whitelisted_linears"]) == 21
+    assert len(moe_audit["whitelisted_linears"]) == 1176
+    assert len(dense_audit["whitelisted_linears"]) == 24
 
-    # 2. Run live forward + backward QAT-LoRA STE + FP8 / NVFP4 / MXFP4 export on compact MoE model
+    # 2. Run live forward + backward QAT-LoRA STE + FP8 / NVFP4 / MXFP4 export on compact MoE model (block_size=8)
     mini_cfg = DeepSeekV41DSparkConfig(
         vocab_size=256,
         hidden_size=64,
@@ -582,9 +599,9 @@ def cmd_self_test(_: argparse.Namespace) -> None:
         target_layer_ids=[36, 37, 38],
         num_attention_heads=8,
         kv_latent_dim=32,
-        qk_rope_head_dim=32,
+        qk_rope_head_dim=16,
         q_lora_rank=32,
-        o_lora_rank=32,
+        o_lora_rank_per_group=32,
         o_num_groups=4,
         sliding_window=32,
         ffn_type="moe",
@@ -592,7 +609,7 @@ def cmd_self_test(_: argparse.Namespace) -> None:
         num_routed_experts=4,
         num_experts_per_tok=2,
         num_shared_experts=1,
-        block_size=5,
+        block_size=8,
         mask_token_id=250,
         num_anchors=4,
         markov_rank=32,
@@ -602,18 +619,18 @@ def cmd_self_test(_: argparse.Namespace) -> None:
     draft = DeepSeekV41DSparkModel(mini_cfg).to(torch.bfloat16)
 
     wrapped = inject_qat_lora(draft, rank=4, alpha=8.0, fmt="nvfp4", mode="w4a16")
-    assert len(wrapped) == expected_whitelisted_linear_count(mini_cfg)  # 3 * (4 + 3 + 12) = 57
+    assert len(wrapped) == expected_whitelisted_linear_count(mini_cfg)  # 3 * (5 + 3 + 12) = 60
 
-    inp = torch.randint(0, 240, (1, 28))
-    lmask = torch.zeros((1, 28), dtype=torch.uint8)
-    lmask[:, 6:26] = 1
-    th = torch.randn(1, 28, 3 * 64, dtype=torch.bfloat16) * 0.02
-    tl = torch.randn(1, 28, 64, dtype=torch.bfloat16) * 0.02
+    inp = torch.randint(0, 240, (1, 32))
+    lmask = torch.zeros((1, 32), dtype=torch.uint8)
+    lmask[:, 6:30] = 1
+    th = torch.randn(1, 32, 3 * 64, dtype=torch.bfloat16) * 0.02
+    tl = torch.randn(1, 32, 64, dtype=torch.bfloat16) * 0.02
 
     fwd = draft(input_ids=inp, target_hidden_states=th, loss_mask=lmask, target_last_hidden_states=tl)
     loss = compute_dspark_loss(
         outputs=fwd,
-        loss_decay_gamma=4.0,
+        loss_decay_gamma=5.5,
         ce_loss_alpha=0.1,
         l1_loss_alpha=0.9,
         confidence_head_alpha=1.0,
@@ -635,7 +652,7 @@ def cmd_self_test(_: argparse.Namespace) -> None:
             assert summary["whitelisted_linears_quantized"] == len(wrapped)
 
     print(
-        "[PASS] quantize_and_qat_dspark 1173/21 whitelist audit, NVFP4 QAT-LoRA STE, "
+        "[PASS] quantize_and_qat_dspark 1176/24 whitelist audit, block8 NVFP4 QAT-LoRA STE, "
         "and FP8 / NVFP4 / MXFP4 uint8 export self-test passed!"
     )
 

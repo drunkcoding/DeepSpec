@@ -1,26 +1,16 @@
-"""Stage-1 Public BF16 Reproduction Config for DeepSeek-V4.1-Flash-1214 DSpark in DeepSpec.
+"""Stage-1 Public BF16 Reproduction Config for DeepSeek-V4.1-Flash-1214 DSpark (`512`-Row KV ABI) in DeepSpec.
 
-Native `DeepSeek-V4.1-Flash-1214` (`arXiv:2607.05147` + `arXiv:2609.19969`) DSpark specification:
+Exact `DeepSeek-V4.1-Flash-1214` (`arXiv:2607.05147` + `arXiv:2609.19969`) `mtp.0..2` specification:
 - Target model: `deepseek-ai/DeepSeek-V4.1-Flash-1214` (40 CED layers: 20 encoder + 20 decoder,
-  `vocab_size=129280`, `hidden_size=5120`, 4 mHC parallel residual streams).
-- Draft trunk: 3 MLA-SWA-128 layers (`num_attention_heads=64`, shared KV latent `kv_latent_dim=512`
-  + `qk_rope_head_dim=64`, `q_lora_rank=1280`, 8-group `o_lora_rank=1024`, `sliding_window=128`)
-  with 128 routed experts (top-3) + 1 shared expert (`moe_intermediate_size=2304`).
+  `vocab_size=129280`, `hidden_size=5120`, 4 single-pass Sinkhorn-20 mHC residual streams).
+- Draft trunk (`mtp.0..2`): 3 MLA-SWA-128 layers (`num_attention_heads=64`, `512`-row shared KV latent
+  `wkv [512, 5120]` with **in-place interleaved RoPE** on `[..., 448:512]`, `attn_sink F32 [64]`,
+  post-attention `rope^-1`, `q_lora_rank=1280`, 8-group `o_lora_rank_per_group=1024`, `sliding_window=128`)
+  with 128 routed experts (top-3, `sqrt(softplus)`, `routed_scaling_factor=1.5`, `swiglu_limit=10.0`)
+  + 1 shared expert (`moe_intermediate_size=2304`).
 - Taps & semi-autoregressive heads: post-layer indices `[36, 37, 38]` (= layer inputs `37, 38, 39`
-  mean across the 4 mHC residual streams), `block_size=5` proposals (target verifies 1 anchor + 5
-  proposals = 6 tokens), bidirectional draft block + SWA-128 context FlexAttention,
-  `mask_token_id=128799`, `markov_rank=256` (`vanilla`), and `AcceptRatePredictor`
-  (`confidence_head_alpha=1.0`, `confidence_head_with_markov=True`).
-- Compound objective: decayed CE (`ce_loss_alpha=0.1`) + exact rejection-sampling L1
-  (`l1_loss_alpha=0.9`, `loss_decay_gamma=4.0`) + binary prefix-acceptance BCE (`1.0`).
-
-Hardware execution modes on 8x 72GB GPUs (`576 GB` VRAM; V4.1-Flash-1214 requires ~298 GiB VRAM
-across 8 GPUs with 188.8 GiB CPU Engram offload and cannot fit on 4x 72GB GPUs):
-1. Single-Node 8x 72GB Rolling-Shard Mode: set `data.target_cache_path` to each rolling 20K-sample
-   `TargetCache` (~3.05 TiB/shard at 4096 len, built with `--no-enable-decoder-swa-bounded-replay`).
-2. Two-Node (8+8 GPUs) Disaggregated Zero-Disk Mode: leave `data.target_cache_path=None` and point
-   `data.online_tap_host` at Node A running `tools/deepseek_v41_dspark/scripts/tap_server_dsv41.py`
-   (add `--opts train.sharding_strategy=hybrid_shard_zero2` for multi-node FSDP).
+  mean across the 4 mHC residual streams), `block_size=5` proposals (`6` target verify rows),
+  `mask_token_id=128799`, `markov_rank=256` (`vanilla`), and `SingleLinearAcceptPredictor` (`[1, 5376]`).
 """
 
 import os
@@ -41,34 +31,41 @@ model = dict(
     num_draft_layers=3,
     hidden_size=5120,
     vocab_size=129280,
-    # Shared-latent MLA-SWA-128 geometry
     num_attention_heads=64,
     kv_latent_dim=512,
     qk_rope_head_dim=64,
+    rope_in_place=True,
+    rope_interleaved=True,
+    use_attn_sink=True,
     q_lora_rank=1280,
-    o_lora_rank=1024,
+    o_lora_rank_per_group=1024,
     o_num_groups=8,
     sliding_window=128,
-    # Native 128-expert top-3 + 1 shared MoE FFN
+    rope_theta=10000.0,
+    rms_norm_eps=1e-20,
+    hc_mult=4,
+    hc_sinkhorn_iters=20,
     ffn_type="moe",
     moe_intermediate_size=2304,
     num_routed_experts=128,
     num_experts_per_tok=3,
     num_shared_experts=1,
-    routed_scaling_factor=2.5,
-    # DSpark block-5 semi-autoregressive contract
+    router_scoring_func="sqrtsoftplus",
+    routed_scaling_factor=1.5,
+    swiglu_limit=10.0,
     block_size=5,
     target_layer_ids=[36, 37, 38],
     mask_token_id=128799,
     num_anchors=512,
     markov_rank=256,
     markov_head_type="vanilla",
+    confidence_head_type="linear",
     confidence_head_alpha=1.0,
     confidence_head_with_markov=True,
-    # DeepSpec compound DSpark objective (arXiv:2607.05147)
     loss_decay_gamma=4.0,
     ce_loss_alpha=0.1,
     l1_loss_alpha=0.9,
+    mtp_finetune_mode="full",
     freeze_experts_for_colocated=False,
     freeze_backbone_for_ablation=False,
     export_serving_checkpoint=True,
@@ -95,8 +92,6 @@ logging = dict(
 )
 
 data = dict(
-    # Single-node 8x72GB rolling-shard mode: pass `--opts data.target_cache_path=./artifacts/cache/dsv41_shard_00`
-    # Two-node (8+8) zero-disk mode: keep `target_cache_path=None` and set `online_tap_host` to Node A IP
     target_cache_path=None,
     train_jsonl_path="./artifacts/datasets/dsv41_1214_public_onpolicy_regen.jsonl",
     online_tap_scheme="http",

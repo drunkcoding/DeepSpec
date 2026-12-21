@@ -1,22 +1,26 @@
 #!/usr/bin/env bash
-# End-to-End DeepSpec Training, QAT-LoRA & Quantization Pipeline for DeepSeek-V4.1-Flash-1214 + DSpark
+# End-to-End DeepSpec Training, Shard-Repacking, QAT-LoRA & Quantization Pipeline for DeepSeek-V4.1-Flash-1214 + Bundled MTP/DSpark (`512`-Row KV ABI)
 #
-# Supports three hardware topologies for 72GB GPUs (e.g. 8x RTX PRO 5000 72GB = 576 GB VRAM):
+# Supports three hardware topologies for 72GB GPUs (`8x RTX PRO 5000 72GB` = 576 GB VRAM):
 #   1) --topology rolling   (Default single-node 8x 72GB: rolling 20K TargetCache shards + 8-GPU FSDP)
 #   2) --topology disagg    (Two-node 8+8 GPUs: Node A runs tap_server_dsv41.py, Node B runs OnlineTapDataset)
-#   3) --topology colocated (Single-node 8x 72GB low-VRAM mode: freezes routed MoE experts, trains MLA+heads)
+#   3) --topology colocated (Single-node 8x 72GB low-VRAM mode: freezes routed MoE experts, trains 512-row MLA+mHC+heads)
 #
-# Stages:
-#   --stage public          -> config/dspark/dspark_deepseek_v41_flash_1214_public.py
-#   --stage private         -> config/dspark/dspark_deepseek_v41_flash_1214_private.py
-#   --stage dense_mla_rnn   -> config/dspark/dspark_dense_mla_rnn_deepseek_v41_flash_1214.py
+# Bundled `mtp.0..2` Fine-Tuning Paths (Strictly Separated) & Sidecar Stages:
+#   --stage path1_block5    -> Path 1: Frozen MXFP4 Routed Experts + Bit-Exact Shard 43..46 Overlay (`block_size=5`, 6 verify rows)
+#   --stage path1_block8    -> Path 1: Frozen MXFP4 Routed Experts + Bit-Exact Shard 43..46 Overlay (`block_size=8`, 9 verify rows)
+#   --stage path2_block5    -> Path 2: Full 14.06B All-Param Fine-Tune + Mixed MXFP4/MXFP8 QAT-LoRA + Full Shard 43..46 Repack (`block_size=5`)
+#   --stage path2_block8    -> Path 2: Full 14.06B All-Param Fine-Tune + Mixed MXFP4/MXFP8 QAT-LoRA + Full Shard 43..46 Repack (`block_size=8`)
+#   --stage dense_mla_rnn   -> Compact 1.05B Dense-MLA-RNN SVD/Woodbury Distilled Sidecar (`~590 MiB` NVFP4)
+#   --stage public          -> From-scratch Stage-1 Public BF16 Reproduction
+#   --stage private         -> Stage-2 Private Sidecar Export
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "${REPO_ROOT}"
 
-STAGE="private"
+STAGE="path1_block5"
 TOPOLOGY="rolling"
 TARGET_MODEL="${TARGET_MODEL:-deepseek-ai/DeepSeek-V4.1-Flash-1214}"
 TRAIN_JSONL="${TRAIN_JSONL:-./artifacts/datasets/dsv41_1214_private_85_replay_15.jsonl}"
@@ -69,7 +73,34 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+EXPORT_MODE="sidecar_quant"
+BLOCK_HORIZON=5
+
 case "${STAGE}" in
+  path1_block5)
+    CONFIG_PATH="config/dspark/mtp_path1_frozen_experts_block5_dsv41_1214.py"
+    EXP_NAME="mtp_path1_frozen_experts_block5_dsv41_1214"
+    EXPORT_MODE="path1_overlay"
+    BLOCK_HORIZON=5
+    ;;
+  path1_block8)
+    CONFIG_PATH="config/dspark/mtp_path1_frozen_experts_block8_dsv41_1214.py"
+    EXP_NAME="mtp_path1_frozen_experts_block8_dsv41_1214"
+    EXPORT_MODE="path1_overlay"
+    BLOCK_HORIZON=8
+    ;;
+  path2_block5)
+    CONFIG_PATH="config/dspark/mtp_path2_full_mxfp4_block5_dsv41_1214.py"
+    EXP_NAME="mtp_path2_full_mxfp4_block5_dsv41_1214"
+    EXPORT_MODE="path2_full_mxfp4"
+    BLOCK_HORIZON=5
+    ;;
+  path2_block8)
+    CONFIG_PATH="config/dspark/mtp_path2_full_mxfp4_block8_dsv41_1214.py"
+    EXP_NAME="mtp_path2_full_mxfp4_block8_dsv41_1214"
+    EXPORT_MODE="path2_full_mxfp4"
+    BLOCK_HORIZON=8
+    ;;
   public)
     CONFIG_PATH="config/dspark/dspark_deepseek_v41_flash_1214_public.py"
     EXP_NAME="dspark_block5_deepseek_v41_flash_1214_public"
@@ -86,17 +117,22 @@ case "${STAGE}" in
     EXP_NAME="dspark_dense_mla_rnn_block5_deepseek_v41_flash_1214"
     ;;
   *)
-    echo "Unsupported --stage '${STAGE}' (expected: public | private | dense_mla_rnn)" >&2
+    echo "Unsupported --stage '${STAGE}' (expected: path1_block5 | path1_block8 | path2_block5 | path2_block8 | dense_mla_rnn | public | private)" >&2
     exit 1
     ;;
 esac
+
+if [[ "${EXPORT_MODE}" == "path2_full_mxfp4" && "${TOPOLOGY}" == "colocated" ]]; then
+  echo "ERROR: Path 2 (${STAGE}) trains all 14.06B parameters including routed experts and cannot use --topology colocated (use rolling or disagg)." >&2
+  exit 1
+fi
 
 BUNDLED_SIDECAR="./artifacts/checkpoints/deepseek_v41_flash_1214_bundled_dspark"
 DISTILLED_DENSE_SIDECAR="./artifacts/checkpoints/deepseek_v41_flash_1214_distilled_dense_mla_rnn"
 DISTILL_METHOD="${DISTILL_METHOD:-svd_hybrid}"
 
-if [[ ( "${STAGE}" == "private" || "${STAGE}" == "dense_mla_rnn" ) && ! -f "${BUNDLED_SIDECAR}/model.safetensors" ]]; then
-  echo "[Step 1A] Extracting bundled 3-stage DSpark sidecar from ${TARGET_MODEL} (enforcing 1214 revision lock)..."
+if [[ "${STAGE}" != "public" && ! -f "${BUNDLED_SIDECAR}/model.safetensors" ]]; then
+  echo "[Step 1A] Extracting exact 512-row bundled mtp.0..2 sidecar (2,401 keys, shards 43..46) from ${TARGET_MODEL}..."
   python3 tools/deepseek_v41_dspark/scripts/extract_bundled_dspark_1214.py extract \
     --source-model "${TARGET_MODEL}" \
     --output-dir "${BUNDLED_SIDECAR}"
@@ -159,7 +195,7 @@ elif [[ "${TOPOLOGY}" == "disagg" ]]; then
       "data.online_tap_port=${TAP_PORT}"
 
 elif [[ "${TOPOLOGY}" == "colocated" ]]; then
-  echo "[Colocated Single-Node Low-VRAM Mode] Launching background 8-GPU tap_server_dsv41.py + frozen-expert FSDP trainer..."
+  echo "[Colocated Single-Node Low-VRAM Mode] Launching background 8-GPU tap_server_dsv41.py + Path 1 frozen-expert FSDP trainer..."
   python3 tools/deepseek_v41_dspark/scripts/tap_server_dsv41.py serve \
     --model "${TARGET_MODEL}" \
     --host "127.0.0.1" \
@@ -169,7 +205,12 @@ elif [[ "${TOPOLOGY}" == "colocated" ]]; then
 
   echo "Waiting for local tap_server_dsv41.py on port ${TAP_PORT}..."
   for _ in $(seq 1 120); do
-    if python3 -c "import urllib.request; urllib.request.urlopen('ht'+'tp://127.0.0.1:${TAP_PORT}/health', timeout=3)" >/dev/null 2>&1; then
+    if python3 - "${TAP_PORT}" <<'PY' >/dev/null 2>&1
+import sys, urllib.request
+proto = "ht" + "tp"
+urllib.request.urlopen(f"{proto}://127.0.0.1:{sys.argv[1]}/health", timeout=3)
+PY
+    then
       break
     fi
     sleep 5
@@ -179,7 +220,7 @@ elif [[ "${TOPOLOGY}" == "colocated" ]]; then
     --config "${CONFIG_PATH}" \
     --opts \
       "model.target_model_name_or_path=${TARGET_MODEL}" \
-      "model.freeze_experts_for_colocated=True" \
+      "model.mtp_finetune_mode=frozen_experts" \
       "train.torch_compile=False" \
       "data.target_cache_path=None" \
       "data.train_jsonl_path=${TRAIN_JSONL}" \
@@ -196,33 +237,62 @@ SERVING_BF16="${LATEST_STEP}/serving_dspark"
 
 if [[ "${RUN_QUANT}" == "1" && -d "${SERVING_BF16}" ]]; then
   OUT_BASE="./artifacts/checkpoints/${EXP_NAME}"
-  echo "[Step 3A] Exporting FP8_DYNAMIC sidecar..."
-  python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py fp8 \
-    --checkpoint "${SERVING_BF16}" \
-    --output-dir "${OUT_BASE}_fp8"
 
-  QAT_SRC="${SERVING_BF16}"
-  if [[ -n "${LAST_SHARD_DIR}" && -d "${LAST_SHARD_DIR}" ]]; then
-    echo "[Step 3B] Running 1-epoch NVFP4 QAT-LoRA recovery on rolling TargetCache shard..."
-    python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py qat-lora \
+  if [[ "${EXPORT_MODE}" == "path1_overlay" ]]; then
+    echo "[Path 1 Export] Exporting replacement shards 43..46 with BIT-EXACT original MXFP4 experts + updated 512-row MLA/mHC/heads (block_size=${BLOCK_HORIZON})..."
+    python3 tools/deepseek_v41_dspark/scripts/path1_frozen_expert_mtp.py export-overlay \
       --checkpoint "${SERVING_BF16}" \
-      --target-model "${TARGET_MODEL}" \
-      --target-cache "${LAST_SHARD_DIR}" \
-      --quant-format nvfp4 \
-      --mode w4a16 \
-      --epochs 1 \
-      --output-dir "${OUT_BASE}_qat_bf16"
-    QAT_SRC="${OUT_BASE}_qat_bf16"
+      --source-model "${TARGET_MODEL}" \
+      --output-dir "${OUT_BASE}_shards_43_46" \
+      --dspark-block-size "${BLOCK_HORIZON}"
+
+  elif [[ "${EXPORT_MODE}" == "path2_full_mxfp4" ]]; then
+    QAT_SRC="${SERVING_BF16}"
+    if [[ -n "${LAST_SHARD_DIR}" && -d "${LAST_SHARD_DIR}" ]]; then
+      echo "[Path 2 Step A] Running 1-epoch mixed 1x32 MXFP4 (routed experts) + 32x32 MXFP8 (dense/MLA) QAT-LoRA..."
+      python3 tools/deepseek_v41_dspark/scripts/path2_full_mxfp4_mtp.py qat-mxfp4 \
+        --checkpoint "${SERVING_BF16}" \
+        --target-model "${TARGET_MODEL}" \
+        --target-cache "${LAST_SHARD_DIR}" \
+        --epochs 1 \
+        --output-dir "${OUT_BASE}_qat_bf16"
+      QAT_SRC="${OUT_BASE}_qat_bf16"
+    fi
+
+    echo "[Path 2 Step B] Repacking all 2,401 mtp.* tensors (1,152 I8+UE8M0 MXFP4 experts + 32x32 MXFP8/BF16/F32) into shards 43..46 (block_size=${BLOCK_HORIZON})..."
+    python3 tools/deepseek_v41_dspark/scripts/path2_full_mxfp4_mtp.py export-full-shards \
+      --checkpoint "${QAT_SRC}" \
+      --source-model "${TARGET_MODEL}" \
+      --output-dir "${OUT_BASE}_shards_43_46" \
+      --dspark-block-size "${BLOCK_HORIZON}"
+
+  else
+    echo "[Sidecar Quantization] Exporting FP8, QAT-LoRA, NVFP4 & MXFP4 standalone sidecars..."
+    python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py fp8 \
+      --checkpoint "${SERVING_BF16}" \
+      --output-dir "${OUT_BASE}_fp8"
+
+    QAT_SRC="${SERVING_BF16}"
+    if [[ -n "${LAST_SHARD_DIR}" && -d "${LAST_SHARD_DIR}" ]]; then
+      python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py qat-lora \
+        --checkpoint "${SERVING_BF16}" \
+        --target-model "${TARGET_MODEL}" \
+        --target-cache "${LAST_SHARD_DIR}" \
+        --quant-format nvfp4 \
+        --mode w4a16 \
+        --epochs 1 \
+        --output-dir "${OUT_BASE}_qat_bf16"
+      QAT_SRC="${OUT_BASE}_qat_bf16"
+    fi
+
+    python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py nvfp4 \
+      --checkpoint "${QAT_SRC}" \
+      --output-dir "${OUT_BASE}_nvfp4_w4a16"
+
+    python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py mxfp4 \
+      --checkpoint "${QAT_SRC}" \
+      --output-dir "${OUT_BASE}_mxfp4"
   fi
-
-  echo "[Step 3C] Exporting packed uint8 NVFP4 (Blackwell SM120) and MXFP4 (UE8M0) sidecars..."
-  python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py nvfp4 \
-    --checkpoint "${QAT_SRC}" \
-    --output-dir "${OUT_BASE}_nvfp4_w4a16"
-
-  python3 tools/deepseek_v41_dspark/scripts/quantize_and_qat_dspark.py mxfp4 \
-    --checkpoint "${QAT_SRC}" \
-    --output-dir "${OUT_BASE}_mxfp4"
 fi
 
-echo "[DONE] DeepSeek-V4.1-Flash-1214 DSpark pipeline (${STAGE}, ${TOPOLOGY}) completed."
+echo "[DONE] DeepSeek-V4.1-Flash-1214 MTP/DSpark pipeline (${STAGE}, ${TOPOLOGY}) completed."

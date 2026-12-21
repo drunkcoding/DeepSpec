@@ -1,4 +1,4 @@
-"""DeepSpec FSDP Trainers for DSpark (Qwen3, Gemma4, and DeepSeek-V4.1-Flash-1214)."""
+"""DeepSpec FSDP Trainers for DSpark (Qwen3, Gemma4, and DeepSeek-V4.1-Flash-1214 Bundled `mtp.0..2`)."""
 
 from __future__ import annotations
 
@@ -49,6 +49,14 @@ import deepspec.utils.training_logger as training_logger
 from deepspec.utils.hfai_suspend import SuspendController
 
 
+def _is_f32_mtp_key(key: str) -> bool:
+    return (
+        ".hc_attn." in key
+        or ".hc_ffn." in key
+        or key.endswith((".attn_sink", ".gate.bias", ".gate.bias_vl"))
+    )
+
+
 class Qwen3DSparkTrainer(BaseTrainer):
     data_collator_cls = CacheCollator
 
@@ -91,11 +99,13 @@ def export_serving_dspark_checkpoint(
     draft_model: DeepSeekV41DSparkModel,
     checkpoint_dir: str,
     target_revision_tag: str = "deepseek-v4.1-flash-1214",
+    mtp_finetune_mode: str = "full",
 ) -> str | None:
     """
-    Export a standalone SGLang / vLLM DSpark sidecar checkpoint under
-    `<checkpoint_dir>/serving_dspark/` (stripping frozen `embed_tokens` and `lm_head`
-    so the sidecar shares the 1214 target model's vocabulary projections at runtime).
+    Export a standalone `DeepSeekV41DSparkModel` sidecar checkpoint under
+    `<checkpoint_dir>/serving_dspark/` (stripping frozen `embed_tokens` and `lm_head`,
+    while keeping `hc_*`, `attn_sink`, and `gate.bias*` in exact `float32` so Path 1 &
+    Path 2 shard repackers write bit-compatible `model-00043..00046-of-00048.safetensors`).
     """
     full_sd = _full_model_state_dict(fsdp_model)
     if not is_global_main_process():
@@ -109,14 +119,17 @@ def export_serving_dspark_checkpoint(
         k = key[len("_orig_mod.") :] if key.startswith("_orig_mod.") else key
         if k.startswith(("embed_tokens.", "lm_head.", "rotary_emb.")):
             continue
-        clean_sd[k] = val.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+        target_dt = torch.float32 if _is_f32_mtp_key(k) else torch.bfloat16
+        clean_sd[k] = val.detach().to(device="cpu", dtype=target_dt).contiguous()
 
     save_file(
         clean_sd,
         str(serving_dir / "model.safetensors"),
         metadata={
             "format": "pt",
-            "producer": "deepspec_dspark_deepseek_v41",
+            "producer": "deepspec_dspark_deepseek_v41_mtp512",
+            "mtp_finetune_mode": str(mtp_finetune_mode),
+            "dspark_block_size": str(draft_model.config.block_size),
             "target_revision_lock": str(target_revision_tag),
         },
     )
@@ -129,6 +142,7 @@ def export_serving_dspark_checkpoint(
             "has_embed_tokens": False,
             "tie_word_embeddings": False,
             "torch_dtype": "bfloat16",
+            "mtp_finetune_mode": str(mtp_finetune_mode),
             "target_revision_lock": str(target_revision_tag),
         }
     )
@@ -136,24 +150,23 @@ def export_serving_dspark_checkpoint(
     cfg_dict.pop("_attn_implementation_autoset", None)
     (serving_dir / "config.json").write_text(json.dumps(cfg_dict, indent=2) + "\n")
     print_on_global_main(
-        f"Exported clean {len(clean_sd)}-tensor DeepSeek-V4.1-Flash-1214 DSpark sidecar to {serving_dir}"
+        f"Exported {len(clean_sd)}-tensor DeepSeek-V4.1-Flash-1214 MTP/DSpark sidecar "
+        f"(mode={mtp_finetune_mode}, block_size={draft_model.config.block_size}) to {serving_dir}"
     )
     return str(serving_dir)
 
 
 class DeepSeekV41DSparkTrainer(BaseTrainer):
     """
-    Native DeepSpec FSDP trainer for `DeepSeek-V4.1-Flash-1214` DSpark (`arXiv:2607.05147`):
-    - Supports BOTH Single-Node 8x72GB Rolling-Shard `CacheDataset` (`data.target_cache_path`)
-      AND Two-Node (8+8) / Colocated Zero-Disk `OnlineTapDataset` (`data.train_jsonl_path`).
-    - Streams ONLY `embed_tokens.weight` + `lm_head.weight` (~2.65 GB BF16) from the 48-shard
-      `510.30 GB` `DeepSeek-V4.1-Flash-1214` safetensors index via `load_target_embed_and_head_fast`
-      instead of loading the 748B model onto CPU RAM on every rank.
-    - Supports warm-starting from the extracted `1214` bundled DSpark sidecar (`model.pretrained_draft_path`),
-      automatic rank-0 MoE-128 -> Dense-13824 SVD/Cholesky + `VanillaMarkov` -> `RNNHead` distillation
-      (`model.distill_from_moe_sidecar_path`), and low-VRAM colocated head/MLA fine-tuning
-      (`model.freeze_experts_for_colocated`).
-    - Automatically exports `<step_*>/serving_dspark/` sidecars on every checkpoint.
+    Native DeepSpec FSDP trainer for `DeepSeek-V4.1-Flash-1214` Bundled `mtp.0..2` (`512`-row KV ABI):
+    - Supports BOTH separate MTP fine-tuning paths:
+      1) **Path 1 (`model.mtp_finetune_mode = "frozen_experts"`)**: freezes all `3 x 128` routed
+         experts so `path1_frozen_expert_mtp.py export-overlay` copies original `I8 + E8M0` MXFP4
+         expert nibbles bit-for-bit (`max|delta| = 0`) and updates only dense/mHC/router/head tensors.
+      2) **Path 2 (`model.mtp_finetune_mode = "full"`)**: trains all `14.06B` sidecar parameters
+         including routed experts, paired with `path2_full_mxfp4_mtp.py` (`qat-mxfp4` + `export-full-shards`).
+    - Supports horizon extension (`block_size = 5 -> 8`, i.e., `6 -> 9` verify rows) with zero tensor
+      shape changes.
     """
 
     data_collator_cls = CacheCollator
@@ -277,11 +290,6 @@ class DeepSeekV41DSparkTrainer(BaseTrainer):
         cache_out_dir: str,
         model_args,
     ) -> str:
-        """
-        Run MoE-128 -> Dense-13824 SVD/Cholesky + VanillaMarkov -> RNNHead distillation ONCE on
-        global rank 0 and write the compact 1.86 GiB checkpoint so all 8 FSDP ranks load bit-identical
-        initial weights without 8x 26.18 GiB duplicate host-RAM loads.
-        """
         if is_global_main_process():
             print_on_global_main(
                 f"Rank-0 Warm-Start Distillation: converting MoE-128 sidecar `{moe_sidecar_path}` "
@@ -302,7 +310,10 @@ class DeepSeekV41DSparkTrainer(BaseTrainer):
             out_p = pathlib.Path(cache_out_dir)
             out_p.mkdir(parents=True, exist_ok=True)
             clean_sd = {
-                k: v.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+                k: v.detach().to(
+                    device="cpu",
+                    dtype=(torch.float32 if _is_f32_mtp_key(k) else torch.bfloat16),
+                ).contiguous()
                 for k, v in dense_tmp.state_dict().items()
                 if not k.startswith(("embed_tokens.", "lm_head.", "rotary_emb."))
             }
@@ -381,20 +392,30 @@ class DeepSeekV41DSparkTrainer(BaseTrainer):
         else:
             draft_model = DeepSeekV41DSparkModel(draft_config)
 
-        if bool(model_args.get("freeze_experts_for_colocated", False)):
+        mtp_mode = str(model_args.get("mtp_finetune_mode", "full")).lower()
+        if mtp_mode == "frozen_experts" or bool(model_args.get("freeze_experts_for_colocated", False)):
             print_on_local_main(
-                "Colocated low-VRAM mode: freezing routed MoE experts; training MLA + fc + MarkovHead + ConfidenceHead..."
+                "Path 1 (`frozen_experts` MTP mode): freezing all 3x128 routed MoE experts; "
+                "training main_proj + 512-row MLA + 4-stream mHC + router + shared_experts + MarkovHead + ConfidenceHead..."
             )
             for name, param in draft_model.named_parameters():
-                if ".mlp.experts." in name:
+                if ".experts." in name:
                     param.requires_grad_(False)
-        elif bool(model_args.get("freeze_backbone_for_ablation", False)):
+        elif mtp_mode == "heads_only" or bool(model_args.get("freeze_backbone_for_ablation", False)):
             print_on_local_main(
-                "Head-only ablation mode: freezing DSpark trunk; training only MarkovHead & ConfidenceHead..."
+                "Head-only ablation mode: freezing trunk; training only MarkovHead & ConfidenceHead..."
             )
             for name, param in draft_model.named_parameters():
                 is_head = name.startswith(("markov_head.", "confidence_head."))
                 param.requires_grad_(is_head)
+        elif mtp_mode == "full":
+            print_on_local_main(
+                "Path 2 (`full` MTP mode): training all 3-stage MTP parameters including 3x128 routed experts..."
+            )
+        else:
+            raise ValueError(
+                f"Unsupported mtp_finetune_mode={mtp_mode!r} (expected 'frozen_experts', 'full', or 'heads_only')"
+            )
         return draft_model
 
     def build_models(self):
@@ -410,6 +431,11 @@ class DeepSeekV41DSparkTrainer(BaseTrainer):
             target_config=target_config,
             model_args=model_args,
         ).to(device=self.device, dtype=self.precision_dtype)
+
+        # Keep mHC & attention sink parameters in FP32 (`use_orig_params=True` FSDP supports mixed param dtypes)
+        for name, param in draft_model.named_parameters():
+            if _is_f32_mtp_key(name):
+                param.data = param.data.float()
 
         emb_source = model_args.get("embed_head_source_path") or tokenizer_repo
         emb_w, head_w = load_target_embed_and_head_fast(emb_source, self.precision_dtype)
@@ -431,6 +457,7 @@ class DeepSeekV41DSparkTrainer(BaseTrainer):
                 target_revision_tag=str(
                     self.args.model.get("target_revision_lock", "deepseek-v4.1-flash-1214")
                 ),
+                mtp_finetune_mode=str(self.args.model.get("mtp_finetune_mode", "full")),
             )
             dist.barrier()
         return checkpoint_dir

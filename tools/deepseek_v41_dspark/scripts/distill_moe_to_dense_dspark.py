@@ -2,19 +2,18 @@
 """
 Standalone MoE-128 -> Dense-MLA-13824 SwiGLU & VanillaMarkov -> RNNHead Distiller for DeepSeek-V4.1-Flash-1214.
 
-Converts the extracted `14.06B`-param (`26.18 GiB` BF16) bundled `1214` 3-stage MoE-128 Top-3 DSpark
-sidecar into a warm-started `996.2M`-param (`1.86 GiB` BF16 / `590 MiB` NVFP4) `Dense-MLA-RNN` sidecar:
-1. Exact copy of `fc`, `hidden_norm`, `norm`, all 3 shared-latent `MLA-SWA-128` attention blocks,
-   all `DeepSeekRMSNorm` layers, and `AcceptRatePredictor` (`confidence_head`).
+Converts the extracted `14.06B`-param bundled `1214` 3-stage MoE-128 Top-3 DSpark (`mtp.0..2`, `512`-row KV ABI)
+sidecar into a warm-started `~1.05B`-param (`~590 MiB` NVFP4) `Dense-MLA-RNN` sidecar:
+1. Exact copy of `main_proj`, `main_norm`, `norm`, all 3 `512`-row in-place-RoPE `MLA-SWA-128` blocks,
+   4-stream Sinkhorn-20 `hc_{attn,ffn}` modules (FP32), `DeepSeekRMSNorm` layers, and `confidence_head`.
 2. Stage-wise MoE-128 -> `13824`-wide SwiGLU FFN distillation:
    - Channels `[0 : 2304]`: lossless copy of `shared_experts` (`100%` activation weight).
    - Channels `[2304 : 13824]` (`11,520` channels): router-weighted Hamilton rank allocation across
      all active routed experts + gate-collinear rank-1 QR/SVD bilinear neuron fusion (`svd_hybrid`),
-     followed by closed-form Prior-Anchored Cholesky Ridge Refit on `down_proj` verified on held-out
-     activations.
+     followed by closed-form Dual Woodbury Eigensolver multi-lambda held-out cross-validated `w2` (`down_proj`) refit.
    - Optional `--target-cache`: propagates real `[36, 37, 38]` 4-stream mHC `TargetCache` hidden states
-     through `fc -> hidden_norm` and each stage's `MLA-SWA-128` block so stage `l` is calibrated on its
-     true in-distribution post-layernorm activations.
+     through `main_proj -> main_norm` and each stage's `MLA-SWA-128` block so stage `l` is calibrated on its
+     true in-distribution post-`ffn_norm` activations.
 3. Step-0 equivalent `VanillaMarkov` -> `RNNHead` initialization (`markov_w1`, `markov_w2`, and optimal
    `tanh`-gain `joint_proj`).
 """
@@ -42,9 +41,10 @@ from deepspec.modeling.dspark.deepseek_v41.distill_init import (  # noqa: E402
     _load_sidecar_tensors,
     distill_moe_layer_to_dense_swiglu,
     distill_moe_sidecar_into_dense_model,
-    warmstart_markov_head_from_sidecar,
 )
 from deepspec.modeling.dspark.markov_head import VanillaMarkov  # noqa: E402
+
+FP32_EXACT_KEY_RE_STR = ("hc_attn.", "hc_ffn.", "attn_sink", "gate.bias")
 
 
 @torch.no_grad()
@@ -58,8 +58,7 @@ def collect_empirical_layer_activations_from_cache(
 ) -> dict[int, torch.Tensor]:
     """
     Propagate real `[36, 37, 38]` `TargetCache` samples through the true `1214` MoE DSpark stages
-    to capture exact in-distribution post-`post_attention_layernorm` FFN inputs `X_l` (`[M, 5120]`)
-    for stages `l = 0, 1, 2`.
+    to capture exact in-distribution post-`ffn_norm` FFN inputs `X_l` (`[M, 5120]`) for stages `l = 0, 1, 2`.
     """
     from deepspec.data import CacheDataset
     from deepspec.trainer.dflash2_trainer import load_target_embed_and_head_fast
@@ -91,7 +90,7 @@ def collect_empirical_layer_activations_from_cache(
                 collected[idx].append(flat)
             return _h
 
-        hooks.append(layer.post_attention_layernorm.register_forward_hook(_make_hook(l_idx)))
+        hooks.append(layer.ffn_norm.register_forward_hook(_make_hook(l_idx)))
 
     seen_tokens = 0
     try:
@@ -178,7 +177,9 @@ def export_distilled_dense_sidecar(
     for k, v in dense_model.state_dict().items():
         if k.startswith(("embed_tokens.", "lm_head.", "rotary_emb.")):
             continue
-        clean_sd[k] = v.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+        keep_fp32 = any(tok in k for tok in FP32_EXACT_KEY_RE_STR)
+        out_dtype = torch.float32 if keep_fp32 else torch.bfloat16
+        clean_sd[k] = v.detach().to(device="cpu", dtype=out_dtype).contiguous()
 
     out_p = pathlib.Path(output_dir)
     out_p.mkdir(parents=True, exist_ok=True)
@@ -242,15 +243,20 @@ def cmd_compare_methods(args: argparse.Namespace) -> None:
     h_size = int(src_cfg.get("hidden_size", 5120))
     n_routed = int(src_cfg.get("num_routed_experts", 128))
     top_k = int(src_cfg.get("num_experts_per_tok", 3))
-    r_scale = float(src_cfg.get("routed_scaling_factor", 2.5))
+    r_scale = float(src_cfg.get("routed_scaling_factor", 1.5))
+    s_func = str(src_cfg.get("router_scoring_func", "sqrtsoftplus"))
+    sw_lim = float(src_cfg.get("swiglu_limit", 10.0))
     work_dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
     from deepspec.modeling.dspark.deepseek_v41.modeling import DeepSeekSwiGLUMLP
 
     results = {}
     for m in ("topk_experts", "global_leverage", "svd_hybrid"):
-        mlp = DeepSeekSwiGLUMLP(h_size, int(args.intermediate_size)).to(torch.bfloat16)
-        ln_w = moe_sd.get("layers.0.post_attention_layernorm.weight", torch.ones(h_size))
+        mlp = DeepSeekSwiGLUMLP(h_size, int(args.intermediate_size), swiglu_limit=sw_lim).to(torch.bfloat16)
+        ln_w = moe_sd.get(
+            "layers.0.ffn_norm.weight",
+            moe_sd.get("layers.0.post_attention_layernorm.weight", torch.ones(h_size)),
+        )
         rep = distill_moe_layer_to_dense_swiglu(
             layer_idx=0,
             moe_sd=moe_sd,
@@ -259,6 +265,8 @@ def cmd_compare_methods(args: argparse.Namespace) -> None:
             num_routed_experts=n_routed,
             top_k=top_k,
             routed_scaling_factor=r_scale,
+            router_scoring_func=s_func,
+            swiglu_limit=sw_lim,
             method=m,
             num_calib_samples=args.calib_samples,
             num_val_samples=args.val_samples,
@@ -273,7 +281,7 @@ def cmd_self_test(_: argparse.Namespace) -> None:
     import tempfile
 
     torch.manual_seed(1214)
-    # 1. Build a mini 16-expert Top-3 + 1 shared MoE DSpark teacher with VanillaMarkov
+    # 1. Build a mini 16-expert Top-3 + 1 shared MoE DSpark teacher (`512`-row style in-place RoPE) with VanillaMarkov
     moe_cfg = DeepSeekV41DSparkConfig(
         vocab_size=256,
         hidden_size=64,
@@ -284,7 +292,7 @@ def cmd_self_test(_: argparse.Namespace) -> None:
         kv_latent_dim=32,
         qk_rope_head_dim=16,
         q_lora_rank=32,
-        o_lora_rank=32,
+        o_lora_rank_per_group=8,
         o_num_groups=4,
         sliding_window=32,
         ffn_type="moe",
@@ -325,7 +333,7 @@ def cmd_self_test(_: argparse.Namespace) -> None:
             ridge_lambda_rel=0.05,
         )
 
-        # Verify held-out validation error strictly improved via Cholesky refit and cosine > 0.75
+        # Verify held-out validation error strictly improved via Woodbury refit and cosine > 0.75
         for l_rep in report["layers"]:
             assert l_rep["val_rel_l2_after_refit"] <= l_rep["val_rel_l2_before_refit"]
             assert l_rep["val_cosine_after_refit"] > 0.75, f"Low distillation cosine: {l_rep}"

@@ -1,80 +1,75 @@
-# DeepSeek-V4.1-Flash-1214 × DSpark Training, Quantization & SM120 Calibration Suite
+# DeepSeek-V4.1-Flash-1214 × Bundled `mtp.0..2` (`512`-Row KV ABI) & DSpark Suite
 
-Native `DeepSpec` (`arXiv:2607.05147`) end-to-end training, sidecar extraction, MoE-to-Dense SVD/Cholesky warm-start distillation, `BF16` → `FP8` → `NVFP4`/`MXFP4` `QAT-LoRA` quantization, and SM120 Hardware-Aware Prefix Scheduler (`STS`) calibration pipeline for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (`arXiv:2609.19969`).
+Native `DeepSpec` (`arXiv:2607.05147`) fine-tuning, shard-repacking (`shards 43–46`), `MoE-128 → Dense-13824` SVD/Woodbury warm-start distillation, mixed `MXFP4 + MXFP8` / `NVFP4` `QAT-LoRA`, extended **`block_size = 8`** horizon support, and SM120 Hardware-Aware Prefix Scheduler (`STS`) calibration for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`**.
 
-## 1. Verified `DeepSeek-V4.1-Flash-1214` & Native `DSpark` Architecture Contract
+## 1. Exact `512`-Row `mtp.0..2` (`2,401` Keys, Shards `43–46`) Architecture Alignment
 
-| Parameter | Target (`DeepSeek-V4.1-Flash-1214`) | Native `DSpark` Sidecar (`MoE-128`) | Compact High-Batch `Dense-MLA-RNN` |
-| --- | --- | --- | --- |
-| **Backbone** | `40` CED layers (`20` enc + `20` dec), `552B` MoE + `196B` Engram (`48` shards, `510.30 GB`) | `3` MLA-SWA-128 stages (`layers.0..2`), shares frozen `embed_tokens` & `lm_head` | `3` MLA-SWA-128 stages (`ffn_type="dense"`) |
-| **Hidden / Vocab** | `H = 5120`, `V = 129280`, `4` mHC parallel residual streams | `H = 5120`, `V = 129280`, `fc: 15360 -> 5120` + `hidden_norm` | `H = 5120`, `V = 129280`, `fc: 15360 -> 5120` + `hidden_norm` |
-| **Attention** | Shared-latent MLA (`512` KV latent + `64` decoupled RoPE, `q_lora=1280`, 8-grp `o_lora=1024`) | Identical shared-latent MLA + **bidirectional** block-5 + `SWA-128` context | Identical shared-latent MLA + **bidirectional** block-5 + `SWA-128` context |
-| **FFN / Experts** | `384` routed top-6 + `1` shared (`I_moe = 2304`), MXFP4 experts + FP8 dense | `128` routed top-3 + `1` shared (`I_moe = 2304`, `14.06B` params, `1,173` quantizable linears) | Dense SwiGLU (`I = 13824 = 2304 shared + 11520 SVD-distilled`, `996.2M` params, `21` quantizable linears, `~590 MiB` NVFP4) |
-| **Tap Contract** | Post-layers `[36, 37, 38]` (= layer inputs `37, 38, 39`) | **Mean across the 4 mHC streams** (`--no-enable-decoder-swa-bounded-replay`) | **Mean across the 4 mHC streams** (`--no-enable-decoder-swa-bounded-replay`) |
-| **Heads & Block** | Continuous `reasoning_effort=1..100`, `T=1.0`, `top_p=0.95` | `block_size=5` (`mask_token_id=128799`), `VanillaMarkov` (`r=256`) + `AcceptRatePredictor` | `block_size=5`, step-0 warm-started `RNNHead` (`r=256`) + `AcceptRatePredictor` |
+Unlike DeepSeek-V2/V3 MLA (`576 = 512 + 64` concatenated decoupled RoPE), `DeepSeek-V4.1-Flash-1214`'s bundled `mtp.0..2` drafter uses **`512`-row shared-latent CSA2/MLA** with **in-place interleaved RoPE** and **post-attention inverse RoPE (`rope⁻¹`)**:
 
-## 2. Three Critical Engineering Guardrails
+| Component | Upstream `1214` `mtp.*` Tensor Keys & Dtypes (`shards 43–46`) | `DeepSeekV41DSparkModel` Exact Alignment |
+| --- | --- | --- |
+| **KV Projection (`512` rows)** | `mtp.{0..2}.attn.wkv.weight` `[512, 5120]` (`F8_E4M3`+`E8M0 [16,160]` or `BF16`) + `kv_norm.weight BF16 [512]` | `RMSNorm_512(wkv(u))` first, then FP32 interleaved RoPE (`θ=10,000`) in-place on `[..., 448:512]`; single `512`-wide latent serves as `K ≡ V` |
+| **Q, Sink & Output `rope⁻¹`** | `wq_a [1280,5120]`, `q_norm [1280]`, `wq_b [32768,1280]`, `attn_sink F32 [64]`, `wo_a [8192,4096]`, `wo_b [5120,8192]` | Softmax scale `512^-0.5` with `exp(attn_sink_h - m)` denominator; **`rope⁻¹(o[..., -64:], pos)`** un-rotates output before 8-group `wo_a -> wo_b` |
+| **4-Stream Sinkhorn-20 mHC** | `hc_{attn,ffn}_fn F32 [24,20480]`, `_base F32 [24]`, `_scale F32 [3]` | Exact FP32 single-pass Sinkhorn-20 (`eps=1e-20`, `hc_eps=1e-6`), collapsing with previous sublayer's `pre_mix` (`[1,0,0,0]` initially) |
+| **MoE-128 Top-3 + 1 Shared** | `experts.{0..127}.{w1,w3} I8 [2304,2560]` + `.scale E8M0 [2304,160]`, `w2 I8 [5120,1152]` + `.scale [5120,72]`; `gate.weight BF16 [128,5120]`, `bias/bias_vl F32 [128]` | `scores = sqrt(softplus(logits))`, `routed_scaling_factor = 1.5`, clamped SwiGLU (`swiglu_limit = 10.0`) |
+| **Tap & Semi-AR Heads** | `mtp.main_proj [5120,15360]`, `main_norm [5120]`, `norm [5120]`, `markov_head.{embed,head} BF16 [129280,256]`, `confidence_head.proj BF16 [1,5376]` | Stream-mean taps `[36,37,38]` (= layer inputs `37,38,39`), `VanillaMarkov` (`r=256`), and `SingleLinearAcceptPredictor [1, 5376]` |
 
-1. **`8× 72GB` (`576 GB` VRAM) Hardware Roofline**: With the `188.8 GiB` FP8 Engram tables (`layers 1, 14`) offloaded to pinned host RAM (`--engram-config '{"placement": "cpu"}'`), `DeepSeek-V4.1-Flash-1214` GPU weights require **`~298 GiB` VRAM** (`~37.25 GiB/GPU` across 8 GPUs) and **cannot fit on 4× 72GB GPUs (`288 GiB < 298 GiB` → OOM)**. Use:
-   - **Single-Node `8× 72GB` Rolling-Shard Mode (`--topology rolling`)**: Phase A uses all 8 GPUs to extract rolling `20K`-sample `TargetCache` v2 shards (`~3.05 TiB/shard` at `4096` seq len); Phase B uses all 8 GPUs for `DeepSeekV41DSparkTrainer` FSDP `shard_grad_op` (streaming only the `2.65 GB` `embed_tokens` + `lm_head` tensors from safetensors).
-   - **Two-Node `8+8` Disaggregated Online Mode (`--topology disagg`)**: Node A serves `tap_server_dsv41.py serve`; Node B streams zero-disk `DSTAP002` taps via `OnlineTapDataset`.
-   - **Single-Node Colocated Low-VRAM Mode (`--topology colocated`)**: Freezes routed MoE experts (`model.freeze_experts_for_colocated=True`) and trains MLA + `fc` + `MarkovHead` + `ConfidenceHead` inside the `~34.75 GiB/GPU` free VRAM headroom.
-2. **Mandatory Full-Prefill SWA Taps**: SGLang enables `--enable-decoder-swa-bounded-replay` by default, computing late decoder layers over only the trailing `128` tokens. Both `docker-compose.yml` and `tap_server_dsv41.py` enforce `enable_decoder_swa_bounded_replay=False` so all supervised anchors receive exact full-prefill hidden states.
-3. **Strict `1214` Revision Lock (`rev 8108c1f477ea`)**: `1017` and `1214` share identical tensor names and shapes across all `96,085` tensors, but `1017` DSpark draft weights severely degrade acceptance on `1214` due to RL and parallel tool-calling distribution shift. `extract_bundled_dspark_1214.py` explicitly blocks `1017` checkpoints.
+## 2. Two Strictly Separate Bundled `mtp.0..2` Fine-Tuning Paths
 
-## 3. Step-by-Step Workflow
+| Dimension | **Path 1: Frozen MXFP4 Experts + Shard Overlay** | **Path 2: Full `14.06B` All-Param + Mixed `MXFP4+MXFP8` QAT-LoRA** |
+| --- | --- | --- |
+| **Configs (`block5` / `block8`)** | `config/dspark/mtp_path1_frozen_experts_block{5,8}_dsv41_1214.py` | `config/dspark/mtp_path2_full_mxfp4_block{5,8}_dsv41_1214.py` |
+| **CLI Tool** | `tools/deepseek_v41_dspark/scripts/path1_frozen_expert_mtp.py` | `tools/deepseek_v41_dspark/scripts/path2_full_mxfp4_mtp.py` |
+| **Trainable Params** | **`569.16M`** (`4.05%`: `main_proj`, `512`-row MLA, 4-stream mHC, routers, shared experts, norms, Markov, confidence) | **`14,055.39M`** (`100%` of `mtp.0..2`, including all `3 × 128` routed experts; FSDP `full_shard`) |
+| **Expert Quantization Noise** | **Zero (`max|Δ| == 0`)** — copies all `2,304` original `I8 + E8M0` expert tensors bit-for-bit from upstream shards `44–46` | 1-epoch mixed `1×32 MXFP4` (`E2M1 + UE8M0` STE on `1,152` expert linears) + `32×32 MXFP8` (`E4M3 + UE8M0` STE on `25` dense linears) QAT-LoRA |
+| **Hardware Topologies** | `rolling`, `disagg`, **and single-node `colocated`** (`~4.6 GiB/GPU` training state) | `rolling` or `disagg` (`8× 72GB` dedicated FSDP `full_shard`) |
+| **Output Artifact** | Drop-in `model-00043..00046-of-00048.safetensors` + updated `config.json` (`dspark_block_size = 5` or `8`) | Drop-in `model-00043..00046-of-00048.safetensors` + updated `config.json` (`dspark_block_size = 5` or `8`) |
 
-### Step 1 — Extract Bundled `1214` DSpark Sidecar (Warm-Start Anchor)
+### Path 1 Commands (`path1_block5` or `path1_block8`)
 
 ```bash
-python3 tools/deepseek_v41_dspark/scripts/extract_bundled_dspark_1214.py extract \
+# End-to-end Path 1 (extract -> train dense/MLA/mHC/router/shared/heads -> bit-exact expert overlay shards 43..46)
+bash tools/deepseek_v41_dspark/scripts/run_dsv41_dspark_pipeline.sh \
+  --stage path1_block8 \
+  --topology rolling
+
+# Or run standalone Path 1 audit & shard overlay export:
+python3 tools/deepseek_v41_dspark/scripts/path1_frozen_expert_mtp.py audit --block-size 8
+python3 tools/deepseek_v41_dspark/scripts/path1_frozen_expert_mtp.py export-overlay \
+  --checkpoint ~/checkpoints/deepspec/mtp_path1_frozen_experts_block8_dsv41_1214/step_latest/serving_dspark \
   --source-model deepseek-ai/DeepSeek-V4.1-Flash-1214 \
-  --output-dir ./artifacts/checkpoints/deepseek_v41_flash_1214_bundled_dspark
+  --output-dir ./artifacts/checkpoints/mtp_path1_block8_shards_43_46 \
+  --dspark-block-size 8
 ```
 
-### Step 2 — Regenerate On-Policy `1214` Traces (`reasoning_effort=100`) & 85/15 Blend
+### Path 2 Commands (`path2_block5` or `path2_block8`)
 
 ```bash
-# Launch 8-GPU SGLang DP8+EP8 server with CPU Engram offload
-docker compose -f tools/deepseek_v41_dspark/docker/docker-compose.yml --profile regen up -d
-
-# Regenerate private & public replay prompts at reasoning_effort=100, T=1.0, top_p=0.95
-python3 tools/deepseek_v41_dspark/scripts/prepare_onpolicy_dsv41.py regenerate \
-  --input-jsonl ./artifacts/datasets/private_prompts.jsonl \
-  --output-jsonl ./artifacts/datasets/dsv41_1214_private_regen.jsonl \
-  --reasoning-effort 100 --temperature 1.0 --top-p 0.95
-
-python3 tools/deepseek_v41_dspark/scripts/prepare_onpolicy_dsv41.py blend \
-  --private-jsonl ./artifacts/datasets/dsv41_1214_private_regen.jsonl \
-  --public-replay-jsonl ./artifacts/datasets/dsv41_1214_public_onpolicy_regen.jsonl \
-  --output-jsonl ./artifacts/datasets/dsv41_1214_private_85_replay_15.jsonl \
-  --private-ratio 0.85
-```
-
-### Step 3 — Warm-Start Distill (for `Dense-MLA-RNN`), Train `BF16`, Run `QAT-LoRA` & Export `FP8` / `NVFP4` / `MXFP4`
-
-```bash
-# Optional standalone MoE-128 -> Dense-13824 SwiGLU SVD/Cholesky + VanillaMarkov -> RNNHead warm-start
-# (also triggered automatically by run_dsv41_dspark_pipeline.sh --stage dense_mla_rnn or rank 0 of train.py)
-python3 tools/deepseek_v41_dspark/scripts/distill_moe_to_dense_dspark.py distill \
-  --moe-sidecar ./artifacts/checkpoints/deepseek_v41_flash_1214_bundled_dspark \
-  --output-dir ./artifacts/checkpoints/deepseek_v41_flash_1214_distilled_dense_mla_rnn \
-  --method svd_hybrid
-
-# Native 128-expert Top-3 MoE DSpark domain adaptation (Single-Node 8x 72GB Rolling-Shard)
+# End-to-end Path 2 (extract -> full 14.06B BF16 FSDP -> 1-epoch mixed MXFP4+MXFP8 QAT-LoRA -> full 2,401-key repack)
 bash tools/deepseek_v41_dspark/scripts/run_dsv41_dspark_pipeline.sh \
-  --stage private \
+  --stage path2_block8 \
   --topology rolling
 
-# High-Concurrency SM120 Compact Dense-MLA + RNNHead + ConfidenceHead variant (warm-started from distilled 1214)
-bash tools/deepseek_v41_dspark/scripts/run_dsv41_dspark_pipeline.sh \
-  --stage dense_mla_rnn \
-  --topology rolling
+# Or run standalone Path 2 mixed MXFP4+MXFP8 QAT-LoRA & full shard repacker:
+python3 tools/deepseek_v41_dspark/scripts/path2_full_mxfp4_mtp.py qat-mxfp4 \
+  --checkpoint ~/checkpoints/deepspec/mtp_path2_full_mxfp4_block8_dsv41_1214/step_latest/serving_dspark \
+  --target-model deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --target-cache ./artifacts/cache/dsv41_1214_rolling/shard_000 \
+  --output-dir ./artifacts/checkpoints/mtp_path2_block8_qat_bf16
+
+python3 tools/deepseek_v41_dspark/scripts/path2_full_mxfp4_mtp.py export-full-shards \
+  --checkpoint ./artifacts/checkpoints/mtp_path2_block8_qat_bf16 \
+  --source-model deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --output-dir ./artifacts/checkpoints/mtp_path2_block8_shards_43_46 \
+  --dspark-block-size 8
 ```
 
-### Step 4 — Evaluate Acceptance & Solve SM120 `DP8+EP8` Dynamic Thresholds `tau*(B)`
+## 3. Serving `block_size = 8` (`9`-Token Verify Window) in SGLang & vLLM
 
-```bash
-DRAFT_ARCH=dense bash tools/deepseek_v41_dspark/scripts/run_dsv41_benchmarks.sh \
-  ./artifacts/checkpoints/dspark_dense_mla_rnn_block5_deepseek_v41_flash_1214_nvfp4_w4a16
-```
+Because `mtp.0..2` uses parallel block drafting (`[anchor, mask × B]`, differentiated only by RoPE positions `p+1..p+B` and sequential `markov_head` conditioning), **zero weight shapes depend on `block_size`**. When deploying `block_size = 8`:
+- `export-overlay` / `export-full-shards` writes `"dspark_block_size": 8` into `config.json` (`text_config`).
+- In SGLang / vLLM, `--speculative-num-draft-tokens` counts the **total target verification width (`1 + block_size`)**:
+  - For `dspark_block_size = 5`: `--speculative-num-draft-tokens 6` (`1` bonus + `5` drafted).
+  - For `dspark_block_size = 7`: `--speculative-num-draft-tokens 8` (`1` bonus + `7` drafted).
+  - For `dspark_block_size = 8`: `--speculative-num-draft-tokens 9` (`1` bonus + `8` drafted).
+- Ensure physical SWA ring capacity is `>= 128 + block_size` (`136` rows for `block_size = 8`), and calibrate batch-dependent dynamic confidence thresholds `tau*(B)` (`calibrate_prefix_scheduler.py`) so high-concurrency batches (`B >= 64`) truncate low-confidence tail positions `6..8` automatically.
