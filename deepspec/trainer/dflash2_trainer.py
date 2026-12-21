@@ -63,24 +63,38 @@ def load_target_embed_and_head_fast(
     directly from safetensors shards without loading the 106 GiB 35B+20B-PLE model on every FSDP rank!
     """
     embed_keys = (
+        "embed.weight",
         "model.embed_tokens.weight",
         "language_model.model.embed_tokens.weight",
+        "model.language_model.embed_tokens.weight",
         "embed_tokens.weight",
     )
     head_keys = (
+        "head.weight",
         "lm_head.weight",
         "language_model.lm_head.weight",
     )
+    native_embed_key = "embed.weight"
+    native_head_key = "head.weight"
 
     index_file = _resolve_hf_or_local_file(target_model_name_or_path, "model.safetensors.index.json")
     single_file = None if index_file else _resolve_hf_or_local_file(target_model_name_or_path, "model.safetensors")
 
     embed_tensor: torch.Tensor | None = None
     head_tensor: torch.Tensor | None = None
+    available_keys: set[str] = set()
 
     if index_file is not None:
         with open(index_file, "r", encoding="utf-8") as f:
             weight_map: dict[str, str] = json.load(f)["weight_map"]
+        available_keys = set(weight_map)
+        has_native_embed = native_embed_key in weight_map
+        has_native_head = native_head_key in weight_map
+        if has_native_embed != has_native_head:
+            raise ValueError(
+                f"Native 1214 target checkpoint must provide both `{native_embed_key}` and "
+                f"`{native_head_key}` (found embed={has_native_embed}, head={has_native_head})."
+            )
         for k in embed_keys:
             if k in weight_map:
                 shard_path = _resolve_hf_or_local_file(target_model_name_or_path, weight_map[k])
@@ -97,18 +111,32 @@ def load_target_embed_and_head_fast(
                     break
     elif single_file is not None:
         with safe_open(single_file, framework="pt", device="cpu") as sf:
-            keys = set(sf.keys())
+            available_keys = set(sf.keys())
+            has_native_embed = native_embed_key in available_keys
+            has_native_head = native_head_key in available_keys
+            if has_native_embed != has_native_head:
+                raise ValueError(
+                    f"Native 1214 target checkpoint must provide both `{native_embed_key}` and "
+                    f"`{native_head_key}` (found embed={has_native_embed}, head={has_native_head})."
+                )
             for k in embed_keys:
-                if k in keys:
+                if k in available_keys:
                     embed_tensor = sf.get_tensor(k).to(dtype=precision_dtype)
                     break
             for k in head_keys:
-                if k in keys:
+                if k in available_keys:
                     head_tensor = sf.get_tensor(k).to(dtype=precision_dtype)
                     break
 
+    native_keys_present = native_embed_key in available_keys or native_head_key in available_keys
+    if native_keys_present and (embed_tensor is None or head_tensor is None):
+        raise ValueError(
+            "Failed to load both native 1214 `embed.weight` and `head.weight` tensors; "
+            "refusing tied/fallback embeddings."
+        )
+
     if embed_tensor is not None and head_tensor is None:
-        # Tied word embeddings fallback
+        # Tied word embeddings fallback for legacy Qwen checkpoints
         head_tensor = embed_tensor.clone()
 
     if embed_tensor is not None and head_tensor is not None:

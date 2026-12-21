@@ -265,7 +265,7 @@ def compute_dspark_loss(
         loss_decay_gamma=loss_decay_gamma,
         l1_loss_alpha=float(l1_loss_alpha),
     )
-    world_size = dist.get_world_size()
+    world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
     global_denominators = _all_reduce_loss_denominators(
         loss_terms,
         world_size=world_size,

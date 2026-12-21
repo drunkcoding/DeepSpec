@@ -3,16 +3,16 @@
 Exact 48-Shard `mtp.0..2` (`2,401`-Key, `512`-Row KV ABI) Extractor & Revision-Lock Auditor
 for `deepseek-ai/DeepSeek-V4.1-Flash-1214`.
 
-Maps DeepSeek's native `inference/model.py` `mtp.*` namespace (`shards 43-46`) 1-to-1 onto
+Maps DeepSeek's native `inference/model.py` `mtp.*` namespace (`shards 44-46`) 1-to-1 onto
 `DeepSeekV41DSparkModel`:
   - `mtp.{0..2}.attn.{wq_a, q_norm, wq_b, wkv [512,5120], kv_norm, wo_a [8192,4096], wo_b [5120,8192], attn_sink [64]}`
   - `mtp.{0..2}.ffn.{gate.{weight,bias,bias_vl}, experts.[0..127].{w1,w2,w3}, shared_experts.{w1,w2,w3}}`
   - `mtp.{0..2}.{attn_norm, ffn_norm, hc_attn_{fn,base,scale}, hc_ffn_{fn,base,scale}}`
-  - `mtp.{main_proj [5120,15360], main_norm [5120], norm [5120]}`
-  - `mtp.markov_head.{embed, head}.weight` -> `markov_head.markov_{w1, w2}.weight`
-  - `mtp.confidence_head.proj.weight` (`[1, 5376]`) -> `confidence_head.proj.weight`
+  - `mtp.0.main_proj.weight [5120,15360]`, `mtp.0.main_norm.weight [5120]`, `mtp.2.norm.weight [5120]`
+  - `mtp.2.markov_head.embed.weight` -> `markov_head.markov_w1.weight`, `mtp.2.markov_head.head.weight` -> `markov_head.markov_w2.weight`
+  - `mtp.2.confidence_head.proj.weight` (`[1, 5376]`) -> `confidence_head.proj.weight`
 
-Also writes `mtp_shard_manifest.json` recording the exact upstream shard filenames (`shards 43-46`)
+Also writes `mtp_shard_manifest.json` recording the exact upstream shard filenames (`shards 44-46`)
 and key ownership so:
   - **Path 1 (`path1_frozen_expert_mtp.py`)** copies the untouched `I8 + E8M0` MXFP4 routed expert
     tensors bit-for-bit (`max|delta| = 0`) while re-quantizing only the fine-tuned FP8/BF16/F32 dense
@@ -56,17 +56,25 @@ MXFP4_E2M1_LUT = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=to
 
 # Exact mapping from published `mtp.*` (and fallback `dspark.*`) keys to `DeepSeekV41DSparkModel`
 MTP_KEY_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Real 1214 nested draft globals (`mtp.0.{main_proj,main_norm}.*`, `mtp.2.{norm,markov_head,confidence_head}.*`)
+    # MUST precede the generic `mtp.N.* -> layers.N.*` rule below.
+    (re.compile(r"^(?:model\.)?mtp\.0\.main_proj\.(.*)$"), r"main_proj.\1"),
+    (re.compile(r"^(?:model\.)?mtp\.0\.main_norm\.(.*)$"), r"main_norm.\1"),
+    (re.compile(r"^(?:model\.)?mtp\.2\.norm\.(.*)$"), r"norm.\1"),
+    (re.compile(r"^(?:model\.)?mtp\.2\.markov_head\.embed\.weight$"), "markov_head.markov_w1.weight"),
+    (re.compile(r"^(?:model\.)?mtp\.2\.markov_head\.head\.weight$"), "markov_head.markov_w2.weight"),
+    (re.compile(r"^(?:model\.)?mtp\.2\.confidence_head\.(.*)$"), r"confidence_head.\1"),
     # mHC parameters: `mtp.N.hc_{attn,ffn}_{fn,base,scale}` -> `layers.N.hc_{attn,ffn}.{fn,base,scale}`
     (re.compile(r"^(?:model\.)?mtp\.([0-2])\.hc_(attn|ffn)_(fn|base|scale)$"), r"layers.\1.hc_\2.\3"),
     # Layer attention, FFN, and layer norms: `mtp.N.<rest>` -> `layers.N.<rest>`
     (re.compile(r"^(?:model\.)?mtp\.([0-2])\.(.*)$"), r"layers.\1.\2"),
-    # Draft globals on `mtp.*`
+    # Legacy flat draft globals on `mtp.*`
     (re.compile(r"^(?:model\.)?mtp\.(main_proj|main_norm|norm)\.(.*)$"), r"\1.\2"),
-    # Markov head: `mtp.markov_head.{embed,head}.weight` -> `markov_head.markov_{w1,w2}.weight`
+    # Legacy Markov head aliases: `mtp.markov_head.{embed,head}.weight` -> `markov_head.markov_{w1,w2}.weight`
     (re.compile(r"^(?:model\.)?mtp\.markov_head\.embed\.weight$"), "markov_head.markov_w1.weight"),
     (re.compile(r"^(?:model\.)?mtp\.markov_head\.head\.weight$"), "markov_head.markov_w2.weight"),
     (re.compile(r"^(?:model\.)?mtp\.markov_head\.(?:markov_)?(w1|w2)(?:\.weight)?$"), r"markov_head.markov_\1.weight"),
-    # Confidence head: `mtp.confidence_head.proj.weight` (`[1, 5376]`)
+    # Legacy confidence head: `mtp.confidence_head.proj.weight` (`[1, 5376]`)
     (re.compile(r"^(?:model\.)?mtp\.confidence_head\.(.*)$"), r"confidence_head.\1"),
     # Alternate `dspark.*` aliases for test mocks
     (re.compile(r"^(?:model\.)?dspark\.layers\.([0-2])\.hc_(attn|ffn)_(fn|base|scale)$"), r"layers.\1.hc_\2.\3"),
@@ -83,10 +91,12 @@ MTP_KEY_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 DEEPSPEC_TO_MTP_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^layers\.([0-2])\.hc_(attn|ffn)\.(fn|base|scale)$"), r"mtp.\1.hc_\2_\3"),
     (re.compile(r"^layers\.([0-2])\.(.*)$"), r"mtp.\1.\2"),
-    (re.compile(r"^(main_proj|main_norm|norm)\.(.*)$"), r"mtp.\1.\2"),
-    (re.compile(r"^markov_head\.markov_w1\.weight$"), "mtp.markov_head.embed.weight"),
-    (re.compile(r"^markov_head\.markov_w2\.weight$"), "mtp.markov_head.head.weight"),
-    (re.compile(r"^confidence_head\.(.*)$"), r"mtp.confidence_head.\1"),
+    (re.compile(r"^main_proj\.(.*)$"), r"mtp.0.main_proj.\1"),
+    (re.compile(r"^main_norm\.(.*)$"), r"mtp.0.main_norm.\1"),
+    (re.compile(r"^norm\.(.*)$"), r"mtp.2.norm.\1"),
+    (re.compile(r"^markov_head\.markov_w1\.weight$"), "mtp.2.markov_head.embed.weight"),
+    (re.compile(r"^markov_head\.markov_w2\.weight$"), "mtp.2.markov_head.head.weight"),
+    (re.compile(r"^confidence_head\.(.*)$"), r"mtp.2.confidence_head.\1"),
 )
 
 
@@ -151,15 +161,99 @@ def map_deepspec_key_to_mtp(dst_key: str) -> str:
     raise KeyError(f"Cannot map DeepSpec key `{dst_key}` back to `mtp.*` namespace")
 
 
+# Hardcoded real 1214 nested six names (NOT generated from the reverse map) -> DeepSpec keys
+HARDCODED_1214_KEY_MAP: tuple[tuple[str, str], ...] = (
+    ("mtp.0.main_proj.weight", "main_proj.weight"),
+    ("mtp.0.main_norm.weight", "main_norm.weight"),
+    ("mtp.2.norm.weight", "norm.weight"),
+    ("mtp.2.markov_head.embed.weight", "markov_head.markov_w1.weight"),
+    ("mtp.2.markov_head.head.weight", "markov_head.markov_w2.weight"),
+    ("mtp.2.confidence_head.proj.weight", "confidence_head.proj.weight"),
+)
+
+HARDCODED_LEGACY_ALIASES: tuple[tuple[str, str], ...] = (
+    ("mtp.main_proj.weight", "main_proj.weight"),
+    ("mtp.main_norm.weight", "main_norm.weight"),
+    ("mtp.norm.weight", "norm.weight"),
+    ("mtp.markov_head.embed.weight", "markov_head.markov_w1.weight"),
+    ("mtp.markov_head.head.weight", "markov_head.markov_w2.weight"),
+    ("mtp.markov_head.markov_w1.weight", "markov_head.markov_w1.weight"),
+    ("mtp.confidence_head.proj.weight", "confidence_head.proj.weight"),
+    ("mtp.1.attn.wkv.weight", "layers.1.attn.wkv.weight"),
+    ("mtp.0.hc_attn_fn", "layers.0.hc_attn.fn"),
+)
+
+
+def validate_key_mapping_rules() -> None:
+    for src, dst in HARDCODED_1214_KEY_MAP:
+        assert map_source_key_to_deepspec(src) == dst, (src, map_source_key_to_deepspec(src), dst)
+        assert map_source_key_to_deepspec("model." + src) == dst, (src, "model-prefixed")
+        assert map_deepspec_key_to_mtp(dst) == src, (dst, map_deepspec_key_to_mtp(dst), src)
+    for src, dst in HARDCODED_LEGACY_ALIASES:
+        assert map_source_key_to_deepspec(src) == dst, (src, map_source_key_to_deepspec(src), dst)
+        assert map_source_key_to_deepspec("model." + src) == dst, (src, "model-prefixed")
+    # Scale tensors remain excluded from source->DeepSpec mapping
+    for scale_key in (
+        "mtp.0.main_proj.weight_scale",
+        "mtp.0.main_proj.scale",
+        "mtp.2.confidence_head.proj.weight_scale",
+        "mtp.0.attn.wkv.scale",
+        "mtp.0.attn.wkv.weight_scale_inv",
+    ):
+        assert map_source_key_to_deepspec(scale_key) is None, scale_key
+
+
 def decode_ue8m0_scales(raw_scale: torch.Tensor) -> torch.Tensor:
-    """Decode `F8_E8M0` / `uint8` / `int8` unsigned biased-127 power-of-two exponent scales (`2^(e - 127)`)."""
-    if raw_scale.dtype in (torch.uint8, torch.int8):
-        u8 = raw_scale.view(torch.uint8)
+    """Decode `F8_E8M0` / `uint8` / `int8` unsigned biased-127 power-of-two exponent scales (`2^(e - 127)`).
+
+    Native `float8_e8m0fnu` scales are reinterpreted byte-for-byte (NOT numerically cast to float),
+    so the stored exponent byte `e` always maps to `2^(e - 127)`.
+    """
+    is_native_e8m0 = hasattr(torch, "float8_e8m0fnu") and raw_scale.dtype == torch.float8_e8m0fnu
+    if raw_scale.dtype in (torch.uint8, torch.int8) or is_native_e8m0:
+        u8 = raw_scale.contiguous().view(torch.uint8)
         exp = u8.to(torch.int32) - 127
         return torch.ldexp(torch.ones_like(exp, dtype=torch.float32), exp)
-    if hasattr(torch, "float8_e8m0fnu") and raw_scale.dtype == torch.float8_e8m0fnu:
-        return raw_scale.float()
     return raw_scale.float()
+
+
+def scale_bytes_like_original(sc_u8: torch.Tensor, orig_scale: torch.Tensor) -> torch.Tensor:
+    """Store UE8M0 exponent bytes in `orig_scale`'s dtype preserving the exact bit pattern.
+
+    Upstream `1214` scales are one-byte (`uint8`, `int8`, or native `float8_e8m0fnu`); a numeric
+    `.to()` cast would corrupt native E8M0 / signed bytes. For one-byte dtypes the bytes are
+    reinterpreted with a contiguous `.view()` and verified by a byte roundtrip.
+    """
+    raw = sc_u8.to(torch.uint8).contiguous()
+    if tuple(raw.shape) != tuple(orig_scale.shape):
+        raise ValueError(
+            f"UE8M0 scale shape mismatch: quantized {tuple(raw.shape)} vs upstream {tuple(orig_scale.shape)}"
+        )
+    orig_dtype = orig_scale.dtype
+    is_native_e8m0 = hasattr(torch, "float8_e8m0fnu") and orig_dtype == torch.float8_e8m0fnu
+    if orig_dtype in (torch.uint8, torch.int8) or is_native_e8m0:
+        out = raw.view(orig_dtype).contiguous()
+        if not torch.equal(out.contiguous().view(torch.uint8), raw):
+            raise AssertionError("UE8M0 scale byte roundtrip failed")
+        return out
+    if orig_dtype in (torch.float32, torch.float16, torch.bfloat16):
+        # Wider-than-byte floating scale: decode the UE8M0 bytes into real `2^(e-127)` values
+        # instead of numerically casting the raw exponent bytes.
+        return decode_ue8m0_scales(raw).to(dtype=orig_dtype)
+    raise TypeError(f"Unsupported upstream scale dtype: {orig_dtype}")
+
+
+FP32_STATE_KEY_RE = re.compile(
+    r"^(?:layers\.\d+\.hc_(?:attn|ffn)\.(?:fn|base|scale)|"
+    r"layers\.\d+\.attn\.attn_sink|"
+    r"layers\.\d+\.ffn\.gate\.bias(?:_vl)?)$"
+)
+
+
+def is_true_fp32_state_key(dst_key: str) -> bool:
+    """`1214` stores ONLY mHC (`hc_{attn,ffn}_{fn,base,scale}`), `attn_sink`, and router
+    `gate.bias` / `gate.bias_vl` as FP32; every other tensor is BF16 (or quantized)."""
+    return FP32_STATE_KEY_RE.match(dst_key) is not None
 
 
 def encode_ue8m0_scales(amax_blocks: torch.Tensor, max_repr: float) -> tuple[torch.Tensor, torch.Tensor]:
@@ -309,11 +403,18 @@ def extract_dspark_sidecar(
 
     wanted_by_shard: dict[str, list[tuple[str, str]]] = {}
     all_mtp_keys_by_shard: dict[str, list[str]] = {}
+    mapped_src_by_dst: dict[str, str] = {}
     for src_key, shard_name in weight_map.items():
         if src_key.startswith(("mtp.", "model.mtp.", "dspark.", "model.dspark.")):
             all_mtp_keys_by_shard.setdefault(shard_name, []).append(src_key)
         dst_key = map_source_key_to_deepspec(src_key)
         if dst_key is not None:
+            prev_src = mapped_src_by_dst.get(dst_key)
+            if prev_src is not None:
+                raise RuntimeError(
+                    f"Duplicate mapped key `{dst_key}`: both `{prev_src}` and `{src_key}` map to it"
+                )
+            mapped_src_by_dst[dst_key] = src_key
             wanted_by_shard.setdefault(shard_name, []).append((src_key, dst_key))
 
     if not wanted_by_shard:
@@ -326,7 +427,13 @@ def extract_dspark_sidecar(
         meta_model = DeepSeekV41DSparkModel(ref_cfg)
         for k, v in meta_model.state_dict().items():
             ref_shapes[k] = tuple(v.shape)
-            ref_dtypes[k] = torch.float32 if v.dtype == torch.float32 else torch.bfloat16
+            # The meta model is built under the default dtype (float32), so `v.dtype` is float32
+            # for every weight; derive the target dtype explicitly instead.
+            ref_dtypes[k] = torch.float32 if is_true_fp32_state_key(k) else torch.bfloat16
+
+    expected_dst_keys = {
+        k for k in ref_shapes if not k.startswith(("embed_tokens.", "lm_head."))
+    }
 
     extracted_sd: dict[str, torch.Tensor] = {}
     key_provenance: dict[str, dict[str, Any]] = {}
@@ -370,6 +477,15 @@ def extract_dspark_sidecar(
                 }
                 hasher.update(dst_key.encode("utf-8"))
                 hasher.update(str(tuple(tensor.shape)).encode("utf-8"))
+
+    got_dst_keys = set(extracted_sd.keys())
+    if got_dst_keys != expected_dst_keys:
+        missing = sorted(expected_dst_keys - got_dst_keys)
+        extra = sorted(got_dst_keys - expected_dst_keys)
+        raise RuntimeError(
+            "Extracted key set does not match expected `1214` MTP state-dict key set: "
+            f"missing={missing[:8]} ({len(missing)}), extra={extra[:8]} ({len(extra)})"
+        )
 
     out_p = pathlib.Path(output_dir)
     out_p.mkdir(parents=True, exist_ok=True)
@@ -440,6 +556,31 @@ def cmd_extract(args: argparse.Namespace) -> None:
 def cmd_self_test(_: argparse.Namespace) -> None:
     import tempfile
 
+    validate_key_mapping_rules()
+
+    # UE8M0 scale byte preservation (uint8/int8 and native F8_E8M0 when available)
+    raw_bytes = torch.tensor([127, 128, 126, 254], dtype=torch.uint8)
+    expected_scales = torch.ldexp(torch.ones(4, dtype=torch.float32), raw_bytes.to(torch.int32) - 127)
+    assert torch.equal(decode_ue8m0_scales(raw_bytes), expected_scales)
+    for scale_dtype in (torch.uint8, torch.int8):
+        stored = scale_bytes_like_original(raw_bytes, torch.empty(4, dtype=scale_dtype))
+        assert stored.dtype == scale_dtype
+        assert torch.equal(stored.contiguous().view(torch.uint8), raw_bytes)
+        assert torch.equal(decode_ue8m0_scales(stored), expected_scales)
+    if hasattr(torch, "float8_e8m0fnu"):
+        native = scale_bytes_like_original(raw_bytes, torch.empty(4, dtype=torch.float8_e8m0fnu))
+        assert native.dtype == torch.float8_e8m0fnu
+        assert torch.equal(native.contiguous().view(torch.uint8), raw_bytes)
+        assert torch.equal(decode_ue8m0_scales(native), expected_scales)
+
+    # Wider-than-byte floating scales must store the decoded `2^(e-127)` values, not raw bytes.
+    small_bytes = torch.tensor([127, 128, 126], dtype=torch.uint8)  # 1.0, 2.0, 0.5
+    small_scales = torch.tensor([1.0, 2.0, 0.5], dtype=torch.float32)
+    for float_dtype in (torch.float32, torch.float16, torch.bfloat16):
+        f_scale = scale_bytes_like_original(small_bytes, torch.empty(3, dtype=float_dtype))
+        assert f_scale.dtype == float_dtype
+        assert torch.equal(f_scale, small_scales.to(float_dtype))
+
     blocked = False
     try:
         verify_1214_revision_lock("deepseek-ai/DeepSeek-V4.1-Flash-1017", revision=None)
@@ -475,10 +616,13 @@ def cmd_self_test(_: argparse.Namespace) -> None:
         confidence_head_type="linear",
     )
     ref_model = DeepSeekV41DSparkModel(mini_cfg).to(torch.bfloat16)
-    # Keep F32 parameters in F32
+    # Keep F32 parameters/buffers in F32 (true FP32 state: hc_*, attn_sink, gate.bias/bias_vl)
     for name, p in ref_model.named_parameters():
-        if ".hc_" in name or name.endswith("attn_sink"):
+        if is_true_fp32_state_key(name):
             p.data = p.data.float()
+    for name, buf in ref_model.named_buffers():
+        if is_true_fp32_state_key(name):
+            buf.data = buf.data.float()
 
     with tempfile.TemporaryDirectory() as tmp:
         src_dir = pathlib.Path(tmp) / "DeepSeek-V4.1-Flash-1214-mock"
@@ -522,6 +666,58 @@ def cmd_self_test(_: argparse.Namespace) -> None:
             reloaded = DeepSeekV41DSparkModel.from_pretrained(str(out_dir), config=mini_cfg, dtype=torch.bfloat16)
             assert reloaded.layers[0].attn.wkv.weight.shape == (64, 64)
             assert reloaded.confidence_head.proj.weight.shape == (1, 64 + 16)
+
+            # Target dtype must be FP32 ONLY for true FP32 state; regular weights stay BF16
+            with safe_open(str(out_dir / "model.safetensors"), framework="pt") as sf_out:
+                fp32_keys = 0
+                for k in sf_out.keys():
+                    is_f32 = is_true_fp32_state_key(k)
+                    fp32_keys += int(is_f32)
+                    got_dtype = sf_out.get_tensor(k).dtype
+                    assert (got_dtype == torch.float32) == is_f32, (k, got_dtype)
+                assert fp32_keys == 3 * 9  # hc_attn/ffn (3+3) + attn_sink + gate.bias + gate.bias_vl
+                assert sf_out.get_tensor("layers.0.attn.wq_a.weight").dtype == torch.bfloat16
+                assert sf_out.get_tensor("layers.0.hc_attn.fn").dtype == torch.float32
+                assert sf_out.get_tensor("layers.0.attn.attn_sink").dtype == torch.float32
+                assert sf_out.get_tensor("layers.0.ffn.gate.bias").dtype == torch.float32
+                assert sf_out.get_tensor("layers.0.ffn.gate.bias_vl").dtype == torch.float32
+
+            # Reject duplicate mapped keys BEFORE emitting anything
+            dup_dir = pathlib.Path(tmp) / "DeepSeek-V4.1-Flash-1214-duplicate"
+            dup_out = pathlib.Path(tmp) / "extracted_duplicate"
+            dup_dir.mkdir()
+            dup_wmap = dict(wmap)
+            dup_wmap["model.mtp.0.main_proj.weight"] = "model-00044-of-00048.safetensors"
+            (dup_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {}, "weight_map": dup_wmap}, indent=2)
+            )
+            dup_rejected = False
+            try:
+                extract_dspark_sidecar(source_model=str(dup_dir), output_dir=str(dup_out), block_size=8)
+            except RuntimeError as exc:
+                dup_rejected = "Duplicate mapped key" in str(exc)
+            assert dup_rejected, "duplicate mapped key was not rejected"
+            assert not (dup_out / "model.safetensors").exists()
+
+            # Reject incomplete key set BEFORE emitting anything
+            missing_dir = pathlib.Path(tmp) / "DeepSeek-V4.1-Flash-1214-missing"
+            missing_out = pathlib.Path(tmp) / "extracted_missing"
+            missing_dir.mkdir()
+            os.symlink(
+                src_dir / "model-00044-of-00048.safetensors",
+                missing_dir / "model-00044-of-00048.safetensors",
+            )
+            missing_wmap = {k: v for k, v in wmap.items() if k != "mtp.2.confidence_head.proj.weight"}
+            (missing_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {}, "weight_map": missing_wmap}, indent=2)
+            )
+            missing_rejected = False
+            try:
+                extract_dspark_sidecar(source_model=str(missing_dir), output_dir=str(missing_out), block_size=8)
+            except RuntimeError as exc:
+                missing_rejected = "does not match expected" in str(exc)
+            assert missing_rejected, "missing expected key was not rejected"
+            assert not (missing_out / "model.safetensors").exists()
         finally:
             DeepSeekV41DSparkConfig.__init__ = orig_init  # type: ignore[method-assign]
 

@@ -9,7 +9,7 @@ from transformers import PretrainedConfig
 from deepspec.modeling.dspark.common import validate_target_layer_ids
 
 
-TRAIN_ATTN_IMPLEMENTATION = "sdpa"
+TRAIN_ATTN_IMPLEMENTATION = "eager"
 
 
 def _get(obj, key: str, default=None):

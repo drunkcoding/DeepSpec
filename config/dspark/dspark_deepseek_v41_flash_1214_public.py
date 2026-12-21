@@ -65,7 +65,9 @@ model = dict(
     loss_decay_gamma=4.0,
     ce_loss_alpha=0.1,
     l1_loss_alpha=0.9,
-    mtp_finetune_mode="full",
+    # NOTE: Stage-1 public is explicitly FROM-SCRATCH. `model.mtp_finetune_mode` is intentionally
+    # absent (its presence triggers strict local-sidecar loading of `pretrained_draft_path`), and
+    # `pretrained_draft_path=None` keeps the trainer on the from-scratch legacy construction path.
     freeze_experts_for_colocated=False,
     freeze_backbone_for_ablation=False,
     export_serving_checkpoint=True,

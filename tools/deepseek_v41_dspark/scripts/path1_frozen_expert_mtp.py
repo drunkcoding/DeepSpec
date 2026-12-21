@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PATH 1 — Frozen-Expert `mtp.0..2` Fine-Tuning & Bit-Exact Expert Shard Overlay (`shards 43-46`).
+PATH 1 — Frozen-Expert `mtp.0..2` Fine-Tuning & Bit-Exact Expert Shard Overlay (`shards 44-46`).
 
 Separate implementation path for **Frozen-Expert MTP Fine-Tuning**:
 1. `audit`: inspects `DeepSeekV41DSparkModel` (`512`-row `wkv` ABI) and verifies that all `1,152`
@@ -9,11 +9,11 @@ Separate implementation path for **Frozen-Expert MTP Fine-Tuning**:
    `shared_experts`, `main_proj`, `markov_head`, and `confidence_head.proj` (`[1, 5376]`) are trainable.
 2. `export-overlay`: builds a drop-in SGLang / vLLM `DeepSeek-V4.1-Flash-1214` serving directory by:
    - **Copying every single routed expert's `I8` MXFP4 nibbles and `E8M0` `.scale` tensor bit-for-bit
-     (`max|delta| == 0`, zero expert quantization loss!)** from the upstream `1214` shards (`43-46`);
+     (`max|delta| == 0`, zero expert quantization loss!)** from the upstream `1214` shards (`44-46`);
    - Encoding only the fine-tuned non-expert `mtp.*` tensors into the **exact per-tensor dtype** present
      in the upstream `1214` shard (`float8_e4m3fn` + `32x32` `UE8M0` `.scale` where upstream used FP8,
      `bfloat16` where upstream used BF16, `float32` on `hc_*`, `attn_sink`, `gate.bias*`);
-   - Symlinking untouched backbone/Engram shards (`00001..00042`, `00047..00048`) and updating
+   - Symlinking untouched backbone/Engram shards (`00001..00043`, `00047..00048`) and updating
      `config.json` (`dspark_block_size` / `text_config.dspark_block_size` = `5` or `8`).
 """
 
@@ -49,6 +49,7 @@ from extract_bundled_dspark_1214 import (  # noqa: E402
     find_companion_scale_key,
     map_source_key_to_deepspec,
     quantize_fp8_block32_ue8m0,
+    scale_bytes_like_original,
     verify_1214_revision_lock,
 )
 
@@ -85,6 +86,11 @@ def export_path1_frozen_expert_overlay(
         revision=None,
         allow_unverified_local=allow_unverified_local,
     )
+
+    if pathlib.Path(output_model_dir).resolve() == pathlib.Path(upstream_1214_dir).resolve():
+        raise RuntimeError(
+            f"Refusing to write Path 1 overlay shards into the upstream 1214 directory `{upstream_1214_dir}`"
+        )
 
     sidecar_p = pathlib.Path(trained_sidecar_dir)
     sidecar_cfg = json.loads((sidecar_p / "config.json").read_text(encoding="utf-8"))
@@ -157,7 +163,7 @@ def export_path1_frozen_expert_overlay(
                     q_fp8, sc_u8 = quantize_fp8_block32_ue8m0(ft_t.bfloat16())
                     orig_sc = sf.get_tensor(scale_k)
                     new_shard_sd[src_k] = q_fp8
-                    new_shard_sd[scale_k] = sc_u8.to(orig_sc.dtype)
+                    new_shard_sd[scale_k] = scale_bytes_like_original(sc_u8, orig_sc)
                     handled_scales.add(scale_k)
                     dense_fp8_updated += 1
                 else:
@@ -315,7 +321,7 @@ def cmd_self_test(_: argparse.Namespace) -> None:
         up_dir.mkdir()
         ft_dir.mkdir()
 
-        # Build mock upstream shard 44 with signed-I8 MXFP4 routed experts + 32x32 FP8 dense
+        # Build mock upstream shards 44-46 with signed-I8 MXFP4 routed experts + 32x32 FP8 dense
         up_shard: dict[str, torch.Tensor] = {}
         ft_sd: dict[str, torch.Tensor] = {}
         for dst_k, v in model.state_dict().items():
@@ -337,16 +343,65 @@ def cmd_self_test(_: argparse.Namespace) -> None:
             else:
                 up_shard[mtp_k] = v.clone()
 
+        # Mock the real 48-shard layout: MTP keys live in shards 44-46; each of those shards also
+        # carries non-MTP tensors (including a non-MTP scale-style key) that must be preserved.
+        shard_names = [
+            "model-00044-of-00048.safetensors",
+            "model-00045-of-00048.safetensors",
+            "model-00046-of-00048.safetensors",
+        ]
+        up_shards: dict[str, dict[str, torch.Tensor]] = {name: {} for name in shard_names}
+        grouped_keys: dict[str, list[str]] = {}
+        for mtp_k in sorted(up_shard):
+            if mtp_k.endswith(".weight"):
+                stem = mtp_k[: -len(".weight")]
+            else:
+                stem = mtp_k
+                for suffix in SCALE_SUFFIXES:
+                    if mtp_k.endswith(suffix):
+                        stem = mtp_k[: -len(suffix)]
+                        break
+            grouped_keys.setdefault(stem, []).append(mtp_k)
+        for idx, stem in enumerate(sorted(grouped_keys)):
+            shard_name = shard_names[idx % len(shard_names)]
+            for mtp_k in grouped_keys[stem]:
+                up_shards[shard_name][mtp_k] = up_shard[mtp_k]
+        for j, shard_name in enumerate(shard_names):
+            plain_k = f"model.layers.{10 + j}.self_attn.q_proj.weight"
+            plain_scale_k = f"model.layers.{10 + j}.self_attn.q_proj.weight_scale_inv"
+            up_shards[shard_name][plain_k] = torch.randn(8, 8, dtype=torch.bfloat16)
+            up_shards[shard_name][plain_scale_k] = torch.randint(120, 134, (8, 8), dtype=torch.uint8)
         save_file({"layers.0.attn_norm.weight": torch.ones(64, dtype=torch.bfloat16)}, str(up_dir / "model-00001-of-00048.safetensors"))
-        save_file(up_shard, str(up_dir / "model-00044-of-00048.safetensors"))
         wmap = {"layers.0.attn_norm.weight": "model-00001-of-00048.safetensors"}
-        for k in up_shard:
-            wmap[k] = "model-00044-of-00048.safetensors"
+        for shard_name, sd in up_shards.items():
+            save_file(sd, str(up_dir / shard_name))
+            for k in sd:
+                wmap[k] = shard_name
         (up_dir / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": wmap}))
         (up_dir / "config.json").write_text(json.dumps({"text_config": {"dspark_block_size": 5}}))
+        upstream_bytes = {
+            name: (up_dir / name).read_bytes()
+            for name in ["model-00001-of-00048.safetensors", *shard_names]
+        }
 
         save_file(ft_sd, str(ft_dir / "model.safetensors"))
         (ft_dir / "config.json").write_text(json.dumps(mini_cfg.to_dict()))
+
+        # Refuse to write into the upstream 1214 directory
+        refused = False
+        try:
+            export_path1_frozen_expert_overlay(
+                trained_sidecar_dir=str(ft_dir),
+                upstream_1214_dir=str(up_dir),
+                output_model_dir=str(up_dir),
+                block_size=8,
+            )
+        except RuntimeError as exc:
+            refused = "upstream" in str(exc)
+        assert refused, "writing into the upstream 1214 directory was not refused"
+        assert {
+            name: (up_dir / name).read_bytes() for name in upstream_bytes
+        } == upstream_bytes
 
         audit = export_path1_frozen_expert_overlay(
             trained_sidecar_dir=str(ft_dir),
@@ -356,14 +411,28 @@ def cmd_self_test(_: argparse.Namespace) -> None:
         )
         assert audit["dspark_block_size"] == 8
         assert audit["required_swa_ring_rows"] == 136
+        assert audit["mtp_shards_rewritten"] == sorted(shard_names)
         patched_cfg = json.loads((out_dir / "config.json").read_text())
         assert patched_cfg["text_config"]["dspark_block_size"] == 8
+        assert {
+            name: (up_dir / name).read_bytes() for name in upstream_bytes
+        } == upstream_bytes
 
-        # Prove bit-for-bit identity on routed expert I8 + UE8M0 tensors!
-        with safe_open(str(out_dir / "model-00044-of-00048.safetensors"), framework="pt") as sf_out:
-            for k, orig_v in up_shard.items():
-                if is_routed_expert_mtp_key(k):
-                    assert torch.equal(orig_v, sf_out.get_tensor(k)), f"Expert tensor `{k}` mutated!"
+        for shard_name, sd in up_shards.items():
+            with safe_open(str(out_dir / shard_name), framework="pt") as sf_out:
+                assert set(sf_out.keys()) == set(sd.keys()), shard_name
+                for k, orig_v in sd.items():
+                    if is_routed_expert_mtp_key(k):
+                        # Prove bit-for-bit identity on routed expert I8 + UE8M0 tensors!
+                        assert torch.equal(orig_v, sf_out.get_tensor(k)), f"Expert tensor `{k}` mutated!"
+                    elif not k.startswith(("mtp.", "model.mtp.")):
+                        assert torch.equal(sf_out.get_tensor(k), orig_v), f"Non-MTP tensor `{k}` mutated!"
+                    elif k.endswith(".scale"):
+                        out_sc = sf_out.get_tensor(k)
+                        assert out_sc.dtype in (torch.uint8, torch.int8)
+                        dst_k = map_source_key_to_deepspec(k[: -len(".scale")] + ".weight")
+                        _, expected_sc_u8 = quantize_fp8_block32_ue8m0(ft_sd[dst_k].bfloat16())
+                        assert torch.equal(out_sc.contiguous().view(torch.uint8), expected_sc_u8)
 
     print("[PASS] Path 1 frozen-expert bit-exact MXFP4 preservation + block_size=8 shard overlay self-test passed!")
 
@@ -376,7 +445,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--block-size", type=int, default=5)
     p_au.set_defaults(func=cmd_audit)
 
-    p_ex = sub.add_parser("export-overlay", help="Write drop-in shards 43-46 with bit-exact MXFP4 experts + updated dense/heads")
+    p_ex = sub.add_parser("export-overlay", help="Write drop-in shards 44-46 with bit-exact MXFP4 experts + updated dense/heads")
     p_ex.add_argument("--checkpoint", required=True, help="Trained Path-1 `serving_dspark` directory")
     p_ex.add_argument("--upstream-model", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
     p_ex.add_argument("--output-dir", required=True)

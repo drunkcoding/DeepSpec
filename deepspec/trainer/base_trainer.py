@@ -52,15 +52,18 @@ _HYBRID_STRATEGIES = (
 )
 
 
+_UNSET = object()
+
+
 def _build_fsdp_kwargs(
-    *, sharding_strategy_name: str, precision_dtype, world_size: int
+    *, sharding_strategy_name: str, precision_dtype, world_size: int, buffer_dtype=_UNSET
 ) -> dict:
     sharding_strategy = _SHARDING_STRATEGIES[sharding_strategy_name]
     fsdp_kwargs = dict(
         use_orig_params=True,
         mixed_precision=MixedPrecision(
             param_dtype=precision_dtype,
-            buffer_dtype=precision_dtype,
+            buffer_dtype=precision_dtype if buffer_dtype is _UNSET else buffer_dtype,
         ),
         sharding_strategy=sharding_strategy,
     )
@@ -313,6 +316,10 @@ class BaseTrainer:
             prefetch_factor=4,
         )
 
+    def _sync_gradients_before_clip(self):
+        """Hook for trainers with FSDP ignored replicated parameters."""
+        return None
+
     def run_batch(self, batch):
         raise NotImplementedError
 
@@ -383,6 +390,7 @@ class BaseTrainer:
                 if not should_sync:
                     continue
 
+                self._sync_gradients_before_clip()
                 grad_norm = FSDP.clip_grad_norm_(
                     self.model,
                     float(self.args.train.max_grad_norm),
@@ -397,7 +405,10 @@ class BaseTrainer:
                     grad_norm=grad_norm.item(),
                 )
 
-                if self.global_step % int(self.args.logging.checkpointing_steps) == 0:
+                if (
+                    self.global_step % int(self.args.logging.checkpointing_steps) == 0
+                    and self.global_step != self.max_train_steps
+                ):
                     self.save_and_eval_checkpoint()
 
                 if self.suspend_controller.requested():

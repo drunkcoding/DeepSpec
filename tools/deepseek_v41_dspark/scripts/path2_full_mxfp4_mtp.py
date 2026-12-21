@@ -11,7 +11,7 @@ Separate implementation path for **Full `14.06B`-Parameter `mtp.0..2` Fine-Tunin
 2. `export-full-shards`: packs ALL `1,152` fine-tuned routed expert tensors into exact DeepSeek
    `convert.py` `I8` (`low nibble = even`, `sign bit 3`, `[2304, 2560]` / `[5120, 1152]`) + `UE8M0`
    `[N, K//32]` `.scale` tensors alongside `32x32` `UE8M0` FP8 dense blocks, writing complete
-   `model-00043..00046-of-00048.safetensors` + updated `config.json` (`dspark_block_size = 5` or `8`).
+   `model-00044..00046-of-00048.safetensors` + updated `config.json` (`dspark_block_size = 5` or `8`).
 """
 
 from __future__ import annotations
@@ -54,6 +54,7 @@ from extract_bundled_dspark_1214 import (  # noqa: E402
     map_source_key_to_deepspec,
     quantize_fp8_block32_ue8m0,
     quantize_mxfp4_block32_ue8m0_i8,
+    scale_bytes_like_original,
     verify_1214_revision_lock,
 )
 from path1_frozen_expert_mtp import (  # noqa: E402
@@ -126,10 +127,16 @@ class MixedMXQATLoRALinear(nn.Module):
         delta = torch.matmul(self.lora_b.float(), self.lora_a.float()) * self.scaling
         return (self.base_weight.float() + delta).to(self.base_weight.dtype)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    @property
+    def weight(self) -> torch.Tensor:
+        """Differentiable fake-quantized merged weight shared by `forward` and grouped `wo_a`."""
         w_m = self.merged_weight()
-        w_fq = mxfp4_1x32_ue8m0_ste(w_m) if self.quant_kind == "mxfp4" else mxfp8_32x32_ue8m0_ste(w_m)
-        return F.linear(x, w_fq, None)
+        if self.quant_kind == "mxfp4":
+            return mxfp4_1x32_ue8m0_ste(w_m)
+        return mxfp8_32x32_ue8m0_ste(w_m)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.weight, None)
 
     @torch.no_grad()
     def to_merged_linear(self) -> nn.Linear:
@@ -166,22 +173,26 @@ def inject_path2_mixed_mx_qat_lora(
         if not isinstance(mod, nn.Linear):
             continue
         if ROUTED_EXPERT_LINEAR_RE.match(name):
-            parent, attr = name.rsplit(".", 1)
+            parent, _, attr = name.rpartition(".")
+            target = model.get_submodule(parent) if parent else model
             setattr(
-                model.get_submodule(parent),
+                target,
                 attr,
                 MixedMXQATLoRALinear(mod, rank=expert_rank, alpha=float(2 * expert_rank), quant_kind="mxfp4"),
             )
             n_mxfp4 += 1
         elif DENSE_MXFP8_LINEAR_RE.match(name):
-            parent, attr = name.rsplit(".", 1)
+            parent, _, attr = name.rpartition(".")
+            target = model.get_submodule(parent) if parent else model
             setattr(
-                model.get_submodule(parent),
+                target,
                 attr,
                 MixedMXQATLoRALinear(mod, rank=dense_rank, alpha=float(2 * dense_rank), quant_kind="mxfp8"),
             )
             n_mxfp8 += 1
 
+    if n_mxfp4 + n_mxfp8 == 0:
+        raise RuntimeError("Path 2 mixed MX QAT-LoRA injection matched zero linears (empty QAT).")
     return {"mxfp4_expert_linears": n_mxfp4, "mxfp8_dense_linears": n_mxfp8}
 
 
@@ -189,8 +200,9 @@ def merge_path2_mixed_mx_qat_lora(model: DeepSeekV41DSparkModel) -> int:
     merged = 0
     for name, mod in list(model.named_modules()):
         if isinstance(mod, MixedMXQATLoRALinear):
-            parent, attr = name.rsplit(".", 1)
-            setattr(model.get_submodule(parent), attr, mod.to_merged_linear())
+            parent, _, attr = name.rpartition(".")
+            target = model.get_submodule(parent) if parent else model
+            setattr(target, attr, mod.to_merged_linear())
             merged += 1
     return merged
 
@@ -209,6 +221,11 @@ def export_path2_full_mxfp4_shards(
         revision=None,
         allow_unverified_local=allow_unverified_local,
     )
+
+    if pathlib.Path(output_model_dir).resolve() == pathlib.Path(upstream_1214_dir).resolve():
+        raise RuntimeError(
+            f"Refusing to write Path 2 repacked shards into the upstream 1214 directory `{upstream_1214_dir}`"
+        )
 
     sidecar_p = pathlib.Path(trained_sidecar_dir)
     sidecar_cfg = json.loads((sidecar_p / "config.json").read_text(encoding="utf-8"))
@@ -250,9 +267,14 @@ def export_path2_full_mxfp4_shards(
             shard_key_set = set(shard_keys)
 
             for src_k in shard_keys:
-                if src_k in handled_scales or src_k.endswith(SCALE_SUFFIXES):
+                if src_k in handled_scales:
                     continue
-                if not src_k.startswith(("mtp.", "model.mtp.")):
+                is_mtp_key = src_k.startswith(("mtp.", "model.mtp."))
+                if src_k.endswith(SCALE_SUFFIXES) and is_mtp_key:
+                    # MTP companion scales are written together with their parent `.weight`
+                    continue
+                if not is_mtp_key:
+                    # Preserve non-MTP tensors (including any non-MTP scales) sharing this shard untouched
                     new_shard_sd[src_k] = sf.get_tensor(src_k)
                     continue
 
@@ -262,20 +284,22 @@ def export_path2_full_mxfp4_shards(
 
                 orig_t = sf.get_tensor(src_k)
                 ft_t = finetuned_sd[dst_k]
+                if ft_t.is_floating_point() and not torch.isfinite(ft_t).all():
+                    raise ValueError(f"Non-finite fine-tuned tensor `{dst_k}` for `{src_k}` in `{sidecar_p}`")
                 scale_k = find_companion_scale_key(src_k, shard_key_set)
 
                 if is_routed_expert_mtp_key(src_k) and orig_t.dtype in (torch.int8, torch.uint8) and scale_k is not None:
                     q_i8, sc_u8 = quantize_mxfp4_block32_ue8m0_i8(ft_t.bfloat16())
                     orig_sc = sf.get_tensor(scale_k)
                     new_shard_sd[src_k] = q_i8.view(orig_t.dtype)
-                    new_shard_sd[scale_k] = sc_u8.to(orig_sc.dtype)
+                    new_shard_sd[scale_k] = scale_bytes_like_original(sc_u8, orig_sc)
                     handled_scales.add(scale_k)
                     mxfp4_packed += 1
                 elif hasattr(torch, "float8_e4m3fn") and orig_t.dtype == torch.float8_e4m3fn and scale_k is not None:
                     q_fp8, sc_u8 = quantize_fp8_block32_ue8m0(ft_t.bfloat16())
                     orig_sc = sf.get_tensor(scale_k)
                     new_shard_sd[src_k] = q_fp8
-                    new_shard_sd[scale_k] = sc_u8.to(orig_sc.dtype)
+                    new_shard_sd[scale_k] = scale_bytes_like_original(sc_u8, orig_sc)
                     handled_scales.add(scale_k)
                     mxfp8_packed += 1
                 else:
@@ -295,6 +319,11 @@ def export_path2_full_mxfp4_shards(
                 "producer": "deepspec_path2_full_mxfp4_mtp_repack",
                 "dspark_block_size": str(eff_block_size),
             },
+        )
+
+    if mxfp4_packed + mxfp8_packed == 0:
+        raise RuntimeError(
+            "Path 2 repack updated zero quantized MTP tensors (no updates); refusing to emit a sidecar."
         )
 
     linked_shards = 0
@@ -344,14 +373,31 @@ def export_path2_full_mxfp4_shards(
 
 def cmd_qat_mxfp4(args: argparse.Namespace) -> None:
     from deepspec.data import CacheDataset
+    from deepspec.modeling.dspark.common import build_anchor_candidate_mask
     from deepspec.trainer.dflash2_trainer import load_target_embed_and_head_fast
     from deepspec.trainer.dspark_trainer import _is_f32_mtp_key
+    from deepspec.trainer.mtp_loader import load_mtp_sidecar
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    draft = DeepSeekV41DSparkModel.from_pretrained(args.checkpoint, dtype=torch.bfloat16).to(device)
-    for n, p in draft.named_parameters():
-        if _is_f32_mtp_key(n):
-            p.data = p.data.float()
+    ckpt_dir = pathlib.Path(args.checkpoint)
+    cfg_file = ckpt_dir / "config.json" if ckpt_dir.is_dir() else ckpt_dir.parent / "config.json"
+    ckpt_cfg = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.is_file() else {}
+    declared_mode = ckpt_cfg.get("mtp_finetune_mode")
+    if declared_mode is None:
+        sf_file = ckpt_dir if ckpt_dir.is_file() else ckpt_dir / "model.safetensors"
+        if sf_file.is_file():
+            with safe_open(str(sf_file), framework="pt", device="cpu") as sf:
+                declared_mode = (sf.metadata() or {}).get("mtp_finetune_mode")
+    if declared_mode is not None and str(declared_mode).lower() != "full":
+        raise RuntimeError(
+            f"Path 2 qat-mxfp4 requires mtp_finetune_mode='full' (got {declared_mode!r}); "
+            "refusing to run Path 2 QAT on a Path 1 serving checkpoint."
+        )
+    draft = load_mtp_sidecar(
+        args.checkpoint,
+        DeepSeekV41DSparkConfig.from_pretrained(args.checkpoint),
+        precision_dtype=torch.bfloat16,
+    ).to(device)
     draft.num_anchors = int(args.anchors_per_seq)
 
     emb_w, head_w = load_target_embed_and_head_fast(args.target_model, torch.bfloat16)
@@ -363,7 +409,11 @@ def cmd_qat_mxfp4(args: argparse.Namespace) -> None:
         expert_rank=args.expert_lora_rank,
         dense_rank=args.dense_lora_rank,
     )
+    if counts["mxfp4_expert_linears"] + counts["mxfp8_dense_linears"] == 0:
+        raise RuntimeError("Path 2 QAT wrapped zero linears (empty QAT); refusing to train.")
     trainable = [p for p in draft.parameters() if p.requires_grad]
+    if not trainable:
+        raise RuntimeError("Path 2 QAT has no trainable parameters (empty QAT); refusing to train.")
     print(
         f"[Path 2 MXFP4+MXFP8 QAT-LoRA] Wrapped {counts['mxfp4_expert_linears']} MXFP4 expert linears + "
         f"{counts['mxfp8_dense_linears']} MXFP8 dense linears; trainable params = {sum(p.numel() for p in trainable):,}"
@@ -388,6 +438,8 @@ def cmd_qat_mxfp4(args: argparse.Namespace) -> None:
     draft.train()
     opt.zero_grad(set_to_none=True)
     step = 0
+    updates = 0
+    samples_done = 0
     for ep in range(args.epochs):
         rng.shuffle(indices)
         for i, s_idx in enumerate(indices):
@@ -396,8 +448,19 @@ def cmd_qat_mxfp4(args: argparse.Namespace) -> None:
             lmask = item["loss_mask"].unsqueeze(0).to(device=device)
             th = item["target_hidden_states"].unsqueeze(0).to(device=device, dtype=torch.bfloat16)
             tl = item["target_last_hidden_states"].unsqueeze(0).to(device=device, dtype=torch.bfloat16)
-            if inp.shape[1] < 24 or int(lmask.sum().item()) < int(draft.block_size + 4):
-                continue
+            if inp.shape[1] < 24:
+                raise RuntimeError(
+                    f"Path 2 QAT sample {s_idx} is too short (seq_len={inp.shape[1]}); refusing to skip"
+                )
+            anchor_candidates = build_anchor_candidate_mask(
+                seq_len=inp.shape[1], loss_mask=lmask
+            )
+            if not bool(anchor_candidates.any().item()):
+                raise RuntimeError(
+                    f"Path 2 QAT sample {s_idx} has no valid DSpark anchor supervision "
+                    f"(requires two consecutive supervised tokens; seq_len={inp.shape[1]}, "
+                    f"loss_tokens={int(lmask.sum().item())}); refusing to skip"
+                )
 
             out = draft(input_ids=inp, target_hidden_states=th, loss_mask=lmask, target_last_hidden_states=tl)
             loss = compute_dspark_loss(
@@ -407,16 +470,34 @@ def cmd_qat_mxfp4(args: argparse.Namespace) -> None:
                 l1_loss_alpha=0.9,
                 confidence_head_alpha=1.0,
             )
+            if not torch.isfinite(loss):
+                raise RuntimeError(
+                    f"Non-finite Path 2 QAT loss at epoch {ep + 1}, sample {s_idx}: {loss.detach().item()}"
+                )
             (loss / args.grad_accum).backward()
+            samples_done += 1
 
             if (i + 1) % args.grad_accum == 0 or (i + 1) == len(indices):
-                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                grad_norm = torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                if not torch.isfinite(grad_norm):
+                    raise RuntimeError(
+                        f"Non-finite Path 2 QAT gradient norm at epoch {ep + 1}, sample {s_idx}"
+                    )
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
+                updates += 1
                 step += 1
                 if step == 1 or step % 20 == 0:
                     print(f"  [Epoch {ep + 1}/{args.epochs} | Step {step}/{total_steps}] loss={loss.item():.4f}", flush=True)
+
+    if updates == 0:
+        raise RuntimeError("Path 2 QAT performed zero optimizer updates; refusing to emit a checkpoint.")
+    expected_samples = n_samples * int(args.epochs)
+    if samples_done != expected_samples:
+        raise RuntimeError(
+            f"Path 2 QAT processed {samples_done}/{expected_samples} samples; refusing partial run."
+        )
 
     merged = merge_path2_mixed_mx_qat_lora(draft)
     assert merged == counts["mxfp4_expert_linears"] + counts["mxfp8_dense_linears"]
@@ -482,9 +563,24 @@ def cmd_self_test(_: argparse.Namespace) -> None:
         if ".hc_" in n or n.endswith("attn_sink"):
             p.data = p.data.float()
 
+    # Empty QAT injection must be rejected (no matching linears)
+    empty_rejected = False
+    try:
+        inject_path2_mixed_mx_qat_lora(nn.Sequential(nn.Linear(4, 4)))
+    except RuntimeError as exc:
+        empty_rejected = "empty QAT" in str(exc)
+    assert empty_rejected, "empty QAT injection was not rejected"
+
     counts = inject_path2_mixed_mx_qat_lora(draft, expert_rank=4, dense_rank=8)
     assert counts["mxfp4_expert_linears"] == 3 * 4 * 3  # 36
     assert counts["mxfp8_dense_linears"] == 1 + 3 * (5 + 3)  # 25
+
+    # `weight` property must return the SAME fake-quantized merged weight used by `forward`
+    wo_a_mod = draft.layers[0].attn.wo_a
+    assert isinstance(wo_a_mod, MixedMXQATLoRALinear)
+    x_probe = torch.randn(2, wo_a_mod.in_features, dtype=torch.bfloat16)
+    assert torch.equal(wo_a_mod(x_probe), F.linear(x_probe, wo_a_mod.weight, None))
+    assert torch.equal(wo_a_mod.weight, mxfp8_32x32_ue8m0_ste(wo_a_mod.merged_weight()))
 
     inp = torch.randint(0, 240, (1, 32))
     lmask = torch.zeros((1, 32), dtype=torch.uint8)
@@ -493,8 +589,39 @@ def cmd_self_test(_: argparse.Namespace) -> None:
     tl = torch.randn(1, 32, 64, dtype=torch.bfloat16) * 0.02
 
     out = draft(input_ids=inp, target_hidden_states=th, loss_mask=lmask, target_last_hidden_states=tl)
+    assert out.confidence_pred is not None
+    assert out.confidence_pred.shape == out.eval_mask.shape == (1, 4, 8)
     loss = compute_dspark_loss(outputs=out, loss_decay_gamma=5.5, ce_loss_alpha=0.1, l1_loss_alpha=0.9, confidence_head_alpha=1.0)
+    assert torch.isfinite(loss), "non-finite DSpark QAT loss"
     loss.backward()
+
+    wo_a_base_weights = 0
+    wo_a_lora_a_grads = 0
+    wo_a_lora_b_grads = []
+    for name, p in draft.named_parameters():
+        if ".attn.wo_a." not in name:
+            continue
+        if name.endswith(".attn.wo_a.base_weight"):
+            # The frozen base weight must stay non-trainable and must never accumulate a grad.
+            assert p.requires_grad is False, f"grouped wo_a base_weight must stay frozen on {name}"
+            assert p.grad is None, f"frozen grouped wo_a base_weight received a gradient on {name}"
+            wo_a_base_weights += 1
+        elif name.endswith(".attn.wo_a.lora_a"):
+            assert p.requires_grad is True, f"grouped wo_a lora_a must be trainable on {name}"
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"bad grouped wo_a lora_a grad on {name}"
+            wo_a_lora_a_grads += 1
+        elif name.endswith(".attn.wo_a.lora_b"):
+            assert p.requires_grad is True, f"grouped wo_a lora_b must be trainable on {name}"
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"bad grouped wo_a lora_b grad on {name}"
+            wo_a_lora_b_grads.append(p.grad)
+        else:
+            raise AssertionError(f"unexpected grouped wo_a parameter `{name}`")
+    assert wo_a_base_weights == 3
+    assert wo_a_lora_a_grads == 3
+    assert len(wo_a_lora_b_grads) == 3
+    for grad in wo_a_lora_b_grads:
+        assert grad.abs().sum().item() > 0.0, "grouped wo_a lora_b grad is zero"
+
     assert merge_path2_mixed_mx_qat_lora(draft) == 36 + 25
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -522,13 +649,59 @@ def cmd_self_test(_: argparse.Namespace) -> None:
             else:
                 up_shard[mtp_k] = v.clone()
 
-        save_file(up_shard, str(up_dir / "model-00044-of-00048.safetensors"))
-        wmap = {k: "model-00044-of-00048.safetensors" for k in up_shard}
+        # Mock the real 48-shard layout: MTP keys live in shards 44-46; each of those shards also
+        # carries non-MTP tensors (including a non-MTP scale-style key) that must be preserved.
+        shard_names = [
+            "model-00044-of-00048.safetensors",
+            "model-00045-of-00048.safetensors",
+            "model-00046-of-00048.safetensors",
+        ]
+        up_shards: dict[str, dict[str, torch.Tensor]] = {name: {} for name in shard_names}
+        grouped_keys: dict[str, list[str]] = {}
+        for mtp_k in sorted(up_shard):
+            if mtp_k.endswith(".weight"):
+                stem = mtp_k[: -len(".weight")]
+            else:
+                stem = mtp_k
+                for suffix in SCALE_SUFFIXES:
+                    if mtp_k.endswith(suffix):
+                        stem = mtp_k[: -len(suffix)]
+                        break
+            grouped_keys.setdefault(stem, []).append(mtp_k)
+        for idx, stem in enumerate(sorted(grouped_keys)):
+            shard_name = shard_names[idx % len(shard_names)]
+            for mtp_k in grouped_keys[stem]:
+                up_shards[shard_name][mtp_k] = up_shard[mtp_k]
+        for j, shard_name in enumerate(shard_names):
+            plain_k = f"model.layers.{10 + j}.self_attn.q_proj.weight"
+            plain_scale_k = f"model.layers.{10 + j}.self_attn.q_proj.weight_scale_inv"
+            up_shards[shard_name][plain_k] = torch.randn(8, 8, dtype=torch.bfloat16)
+            up_shards[shard_name][plain_scale_k] = torch.randint(120, 134, (8, 8), dtype=torch.uint8)
+        wmap = {}
+        for shard_name, sd in up_shards.items():
+            save_file(sd, str(up_dir / shard_name))
+            for k in sd:
+                wmap[k] = shard_name
         (up_dir / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": wmap}))
         (up_dir / "config.json").write_text(json.dumps({"text_config": {"dspark_block_size": 5}}))
+        upstream_bytes = {name: (up_dir / name).read_bytes() for name in shard_names}
 
         save_file(ft_sd, str(ft_dir / "model.safetensors"))
         (ft_dir / "config.json").write_text(json.dumps(mini_cfg.to_dict()))
+
+        # Refuse to write into the upstream 1214 directory
+        refused = False
+        try:
+            export_path2_full_mxfp4_shards(
+                trained_sidecar_dir=str(ft_dir),
+                upstream_1214_dir=str(up_dir),
+                output_model_dir=str(up_dir),
+                block_size=8,
+            )
+        except RuntimeError as exc:
+            refused = "upstream" in str(exc)
+        assert refused, "writing into the upstream 1214 directory was not refused"
+        assert {name: (up_dir / name).read_bytes() for name in shard_names} == upstream_bytes
 
         audit = export_path2_full_mxfp4_shards(
             trained_sidecar_dir=str(ft_dir),
@@ -536,10 +709,43 @@ def cmd_self_test(_: argparse.Namespace) -> None:
             output_model_dir=str(out_dir),
             block_size=8,
         )
+        assert audit["mtp_shards_rewritten"] == sorted(shard_names)
         assert audit["routed_expert_mxfp4_i8_tensors_repacked"] == 36
         assert audit["dense_mxfp8_32x32_tensors_repacked"] == 25
+        assert {name: (up_dir / name).read_bytes() for name in shard_names} == upstream_bytes
 
-    print("[PASS] Path 2 full MXFP4+MXFP8 QAT-LoRA STE & full shard 43-46 repacker (block_size=8) self-test passed!")
+        for shard_name, sd in up_shards.items():
+            with safe_open(str(out_dir / shard_name), framework="pt") as sf_out:
+                out_keys = set(sf_out.keys())
+                assert out_keys == set(sd.keys()), (shard_name, sorted(set(sd) - out_keys)[:4])
+                for k, orig_v in sd.items():
+                    if not k.startswith(("mtp.", "model.mtp.")):
+                        assert torch.equal(sf_out.get_tensor(k), orig_v), f"Non-MTP tensor `{k}` mutated!"
+                    elif k.endswith(".scale"):
+                        assert sf_out.get_tensor(k).dtype in (torch.uint8, torch.int8)
+
+        # Reject non-finite fine-tuned tensors
+        bad_ft_dir = pathlib.Path(tmp) / "finetuned_path2_nonfinite"
+        bad_out_dir = pathlib.Path(tmp) / "repacked_path2_nonfinite"
+        bad_ft_dir.mkdir()
+        bad_sd = dict(ft_sd)
+        bad_sd["layers.0.attn.wo_a.weight"] = bad_sd["layers.0.attn.wo_a.weight"].clone()
+        bad_sd["layers.0.attn.wo_a.weight"][0, 0] = float("nan")
+        save_file(bad_sd, str(bad_ft_dir / "model.safetensors"))
+        (bad_ft_dir / "config.json").write_text(json.dumps(mini_cfg.to_dict()))
+        nonfinite_rejected = False
+        try:
+            export_path2_full_mxfp4_shards(
+                trained_sidecar_dir=str(bad_ft_dir),
+                upstream_1214_dir=str(up_dir),
+                output_model_dir=str(bad_out_dir),
+                block_size=8,
+            )
+        except ValueError as exc:
+            nonfinite_rejected = "Non-finite" in str(exc)
+        assert nonfinite_rejected, "non-finite fine-tuned tensor was not rejected"
+
+    print("[PASS] Path 2 full MXFP4+MXFP8 QAT-LoRA STE & full shard 44-46 repacker (block_size=8) self-test passed!")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -556,12 +762,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_qat.add_argument("--epochs", type=int, default=1)
     p_qat.add_argument("--lr", type=float, default=6e-5)
     p_qat.add_argument("--grad-accum", type=int, default=8)
-    p_qat.add_argument("--anchors-per-seq", type=int, default=128)
+    # Conservative QAT microbatch: 1 sample per forward, 32 anchor blocks per sequence
+    p_qat.add_argument("--anchors-per-seq", type=int, default=32)
     p_qat.add_argument("--max-samples", type=int, default=20_000)
     p_qat.add_argument("--seed", type=int, default=42)
     p_qat.set_defaults(func=cmd_qat_mxfp4)
 
-    p_ex = sub.add_parser("export-full-shards", help="Repack all 2401 MTP keys (including MXFP4 experts) into shards 43-46")
+    p_ex = sub.add_parser("export-full-shards", help="Repack all 2401 MTP keys (including MXFP4 experts) into shards 44-46")
     p_ex.add_argument("--checkpoint", required=True)
     p_ex.add_argument("--upstream-model", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
     p_ex.add_argument("--output-dir", required=True)

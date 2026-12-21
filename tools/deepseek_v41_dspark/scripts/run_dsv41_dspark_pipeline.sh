@@ -31,6 +31,8 @@ TAP_HOST="${TAP_HOST:-127.0.0.1}"
 TAP_PORT="${TAP_PORT:-18200}"
 RUN_QUANT="${RUN_QUANT:-1}"
 KEEP_SHARDS="${KEEP_SHARDS:-0}"
+# Deleting the previous rolling shard is destructive; it only happens when explicitly authorized.
+RECLAIM_PREV_SHARD="${RECLAIM_PREV_SHARD:-0}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -64,6 +66,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --keep-shards)
       KEEP_SHARDS=1
+      shift
+      ;;
+    --reclaim-prev-shard)
+      RECLAIM_PREV_SHARD=1
       shift
       ;;
     *)
@@ -127,15 +133,44 @@ if [[ "${EXPORT_MODE}" == "path2_full_mxfp4" && "${TOPOLOGY}" == "colocated" ]];
   exit 1
 fi
 
-BUNDLED_SIDECAR="./artifacts/checkpoints/deepseek_v41_flash_1214_bundled_dspark"
+# `TARGET_MODEL` is forwarded as the local model + tokenizer path only when it is valid:
+# a CLI/env value that looks like a filesystem path must exist, otherwise fail before launch.
+if [[ "${TARGET_MODEL}" == /* || "${TARGET_MODEL}" == ./* || "${TARGET_MODEL}" == ../* ]]; then
+  if [[ ! -d "${TARGET_MODEL}" ]]; then
+    echo "ERROR: TARGET_MODEL local path does not exist: ${TARGET_MODEL}" >&2
+    exit 1
+  fi
+fi
+TOKENIZER_MODEL="${TARGET_MODEL}"
+
+# block_size=8 (9 verify rows) needs a longer loss window than native block_size=5 (6 verify rows).
+if [[ "${BLOCK_HORIZON}" -ge 8 ]]; then
+  MIN_LOSS_TOKENS=16
+else
+  MIN_LOSS_TOKENS=12
+fi
+
+BUNDLED_SIDECAR_BASE="./artifacts/checkpoints/deepseek_v41_flash_1214_bundled_dspark"
+BUNDLED_SIDECAR="${BUNDLED_SIDECAR_BASE}"
+if [[ "${EXPORT_MODE}" == "path1_overlay" || "${EXPORT_MODE}" == "path2_full_mxfp4" ]]; then
+  BUNDLED_SIDECAR="${BUNDLED_SIDECAR_BASE}_block${BLOCK_HORIZON}"
+fi
 DISTILLED_DENSE_SIDECAR="./artifacts/checkpoints/deepseek_v41_flash_1214_distilled_dense_mla_rnn"
 DISTILL_METHOD="${DISTILL_METHOD:-svd_hybrid}"
 
+PRETRAINED_OPTS=()
+case "${STAGE}" in
+  path1_block5|path1_block8|path2_block5|path2_block8)
+    PRETRAINED_OPTS=(--opts "model.pretrained_draft_path=${BUNDLED_SIDECAR}")
+    ;;
+esac
+
 if [[ "${STAGE}" != "public" && ! -f "${BUNDLED_SIDECAR}/model.safetensors" ]]; then
-  echo "[Step 1A] Extracting exact 512-row bundled mtp.0..2 sidecar (2,401 keys, shards 43..46) from ${TARGET_MODEL}..."
+  echo "[Step 1A] Extracting exact 512-row bundled mtp.0..2 sidecar (2,401 keys, shards 43..46, block_size=${BLOCK_HORIZON}) from ${TARGET_MODEL}..."
   python3 tools/deepseek_v41_dspark/scripts/extract_bundled_dspark_1214.py extract \
     --source-model "${TARGET_MODEL}" \
-    --output-dir "${BUNDLED_SIDECAR}"
+    --output-dir "${BUNDLED_SIDECAR}" \
+    --block-size "${BLOCK_HORIZON}"
 fi
 
 if [[ "${STAGE}" == "dense_mla_rnn" && ! -f "${DISTILLED_DENSE_SIDECAR}/model.safetensors" ]]; then
@@ -157,27 +192,38 @@ if [[ "${TOPOLOGY}" == "rolling" ]]; then
   SHARD_IDX=0
   for (( OFFSET=0; OFFSET<TOTAL_LINES; OFFSET+=SHARD_SIZE )); do
     SHARD_DIR="${CACHE_ROOT}/shard_$(printf '%03d' "${SHARD_IDX}")"
+    # Never delete an existing shard directory: it may hold external user cache.
+    if [[ -d "${SHARD_DIR}" && -n "$(ls -A "${SHARD_DIR}")" ]]; then
+      echo "ERROR: Rolling shard directory '${SHARD_DIR}' already exists and is non-empty. Move or remove it explicitly before re-running." >&2
+      exit 1
+    fi
     echo "[Rolling Phase A | Shard ${SHARD_IDX}] Extracting full-prefill 4-stream mHC taps [36,37,38] (offset=${OFFSET}, max=${SHARD_SIZE})..."
-    rm -rf "${SHARD_DIR}"
     python3 tools/deepseek_v41_dspark/scripts/tap_server_dsv41.py build-rolling-cache \
       --model "${TARGET_MODEL}" \
       --input-jsonl "${TRAIN_JSONL}" \
       --output-dir "${SHARD_DIR}" \
       --sample-offset "${OFFSET}" \
       --max-samples "${SHARD_SIZE}" \
-      --max-length "${MAX_SEQ_LEN}"
+      --max-length "${MAX_SEQ_LEN}" \
+      --min-loss-tokens "${MIN_LOSS_TOKENS}"
 
     echo "[Rolling Phase B | Shard ${SHARD_IDX}] Training ${CONFIG_PATH} across all visible GPUs..."
     python3 train.py \
       --config "${CONFIG_PATH}" \
-      --opts \
-        "model.target_model_name_or_path=${TARGET_MODEL}" \
-        "data.target_cache_path=${SHARD_DIR}" \
-        "train.num_train_epochs=1"
+      --opts "model.target_model_name_or_path=${TARGET_MODEL}" \
+      --opts "model.tokenizer_name_or_path=${TOKENIZER_MODEL}" \
+      ${PRETRAINED_OPTS[@]+"${PRETRAINED_OPTS[@]}"} \
+      --opts "data.target_cache_path=${SHARD_DIR}" \
+      --opts "data.min_loss_tokens=${MIN_LOSS_TOKENS}" \
+      --opts "train.num_train_epochs=1"
 
     if [[ -n "${LAST_SHARD_DIR}" && "${KEEP_SHARDS}" == "0" ]]; then
-      echo "[Rolling Cleanup] Reclaiming previous shard ${LAST_SHARD_DIR} (~3.05 TiB)..."
-      rm -rf "${LAST_SHARD_DIR}"
+      if [[ "${RECLAIM_PREV_SHARD}" == "1" ]]; then
+        echo "[Rolling Cleanup] Reclaiming previous shard ${LAST_SHARD_DIR} (explicitly authorized via --reclaim-prev-shard)..."
+        rm -rf -- "${LAST_SHARD_DIR}"
+      else
+        echo "[Rolling Cleanup] Keeping previous shard ${LAST_SHARD_DIR}; pass --reclaim-prev-shard to delete the shard created by this run."
+      fi
     fi
     LAST_SHARD_DIR="${SHARD_DIR}"
     SHARD_IDX=$((SHARD_IDX + 1))
@@ -187,12 +233,13 @@ elif [[ "${TOPOLOGY}" == "disagg" ]]; then
   echo "[Disaggregated 8+8 Online Mode] Streaming DSTAP002 taps from ${TAP_HOST}:${TAP_PORT}..."
   python3 train.py \
     --config "${CONFIG_PATH}" \
-    --opts \
-      "model.target_model_name_or_path=${TARGET_MODEL}" \
-      "data.target_cache_path=None" \
-      "data.train_jsonl_path=${TRAIN_JSONL}" \
-      "data.online_tap_host=${TAP_HOST}" \
-      "data.online_tap_port=${TAP_PORT}"
+    --opts "model.target_model_name_or_path=${TARGET_MODEL}" \
+    --opts "model.tokenizer_name_or_path=${TOKENIZER_MODEL}" \
+    ${PRETRAINED_OPTS[@]+"${PRETRAINED_OPTS[@]}"} \
+    --opts "data.target_cache_path=null" \
+    --opts "data.train_jsonl_path=${TRAIN_JSONL}" \
+    --opts "data.online_tap_host=${TAP_HOST}" \
+    --opts "data.online_tap_port=${TAP_PORT}"
 
 elif [[ "${TOPOLOGY}" == "colocated" ]]; then
   echo "[Colocated Single-Node Low-VRAM Mode] Launching background 8-GPU tap_server_dsv41.py + Path 1 frozen-expert FSDP trainer..."
@@ -218,14 +265,15 @@ PY
 
   python3 train.py \
     --config "${CONFIG_PATH}" \
-    --opts \
-      "model.target_model_name_or_path=${TARGET_MODEL}" \
-      "model.mtp_finetune_mode=frozen_experts" \
-      "train.torch_compile=False" \
-      "data.target_cache_path=None" \
-      "data.train_jsonl_path=${TRAIN_JSONL}" \
-      "data.online_tap_host=127.0.0.1" \
-      "data.online_tap_port=${TAP_PORT}"
+    --opts "model.target_model_name_or_path=${TARGET_MODEL}" \
+    --opts "model.tokenizer_name_or_path=${TOKENIZER_MODEL}" \
+    ${PRETRAINED_OPTS[@]+"${PRETRAINED_OPTS[@]}"} \
+    --opts "model.mtp_finetune_mode=frozen_experts" \
+    --opts "train.torch_compile=False" \
+    --opts "data.target_cache_path=null" \
+    --opts "data.train_jsonl_path=${TRAIN_JSONL}" \
+    --opts "data.online_tap_host=127.0.0.1" \
+    --opts "data.online_tap_port=${TAP_PORT}"
 else
   echo "Unsupported --topology '${TOPOLOGY}' (expected: rolling | disagg | colocated)" >&2
   exit 1
@@ -242,9 +290,9 @@ if [[ "${RUN_QUANT}" == "1" && -d "${SERVING_BF16}" ]]; then
     echo "[Path 1 Export] Exporting replacement shards 43..46 with BIT-EXACT original MXFP4 experts + updated 512-row MLA/mHC/heads (block_size=${BLOCK_HORIZON})..."
     python3 tools/deepseek_v41_dspark/scripts/path1_frozen_expert_mtp.py export-overlay \
       --checkpoint "${SERVING_BF16}" \
-      --source-model "${TARGET_MODEL}" \
+      --upstream-model "${TARGET_MODEL}" \
       --output-dir "${OUT_BASE}_shards_43_46" \
-      --dspark-block-size "${BLOCK_HORIZON}"
+      --block-size "${BLOCK_HORIZON}"
 
   elif [[ "${EXPORT_MODE}" == "path2_full_mxfp4" ]]; then
     QAT_SRC="${SERVING_BF16}"
@@ -262,9 +310,9 @@ if [[ "${RUN_QUANT}" == "1" && -d "${SERVING_BF16}" ]]; then
     echo "[Path 2 Step B] Repacking all 2,401 mtp.* tensors (1,152 I8+UE8M0 MXFP4 experts + 32x32 MXFP8/BF16/F32) into shards 43..46 (block_size=${BLOCK_HORIZON})..."
     python3 tools/deepseek_v41_dspark/scripts/path2_full_mxfp4_mtp.py export-full-shards \
       --checkpoint "${QAT_SRC}" \
-      --source-model "${TARGET_MODEL}" \
+      --upstream-model "${TARGET_MODEL}" \
       --output-dir "${OUT_BASE}_shards_43_46" \
-      --dspark-block-size "${BLOCK_HORIZON}"
+      --block-size "${BLOCK_HORIZON}"
 
   else
     echo "[Sidecar Quantization] Exporting FP8, QAT-LoRA, NVFP4 & MXFP4 standalone sidecars..."

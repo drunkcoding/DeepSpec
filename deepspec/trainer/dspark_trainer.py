@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+from functools import partial
 from typing import Any
 
 import torch
 import torch.distributed as dist
 from safetensors.torch import save_file
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 from transformers import AutoConfig, AutoTokenizer
 
 from deepspec.data import CacheCollator, CacheDataset, validate_train_cache
@@ -17,6 +20,7 @@ from deepspec.data.online_tap_dataset import OnlineTapDataset
 from deepspec.modeling.dspark.deepseek_v41 import (
     DeepSeekV41DSparkConfig,
     DeepSeekV41DSparkModel,
+    DeepSeekV41MoEFFN,
     build_draft_config as build_deepseek_v41_draft_config,
     distill_moe_sidecar_into_dense_model,
 )
@@ -29,14 +33,23 @@ from deepspec.modeling.dspark.qwen3 import Qwen3DSparkModel
 from deepspec.modeling.dspark.qwen3.config import (
     build_draft_config as build_qwen3_draft_config,
 )
-from deepspec.trainer.base_trainer import BaseTrainer, _compute_training_schedule
+from deepspec.trainer.base_trainer import (
+    BaseTrainer,
+    _build_fsdp_kwargs,
+    _compute_training_schedule,
+)
 from deepspec.trainer.ckpt_manager import (
     _full_model_state_dict,
     discover_latest_checkpoint,
-    load_resume_draft_model,
     load_training_state,
 )
 from deepspec.trainer.dflash2_trainer import load_target_embed_and_head_fast
+from deepspec.trainer.mtp_loader import (
+    is_f32_mtp_key,
+    load_mtp_sidecar,
+    load_resume_checkpoint,
+    move_model_preserving_fp32,
+)
 from deepspec.utils import (
     BF16Optimizer,
     ensure_dir,
@@ -50,11 +63,14 @@ from deepspec.utils.hfai_suspend import SuspendController
 
 
 def _is_f32_mtp_key(key: str) -> bool:
-    return (
-        ".hc_attn." in key
-        or ".hc_ffn." in key
-        or key.endswith((".attn_sink", ".gate.bias", ".gate.bias_vl"))
-    )
+    return is_f32_mtp_key(key)
+
+
+# Only wrap MoE blocks (forward runs on every rank); never wrap experts/layers/forward_packed.
+_DSV41_FSDP_AUTO_WRAP_POLICY = partial(
+    transformer_auto_wrap_policy,
+    transformer_layer_cls={DeepSeekV41MoEFFN},
+)
 
 
 class Qwen3DSparkTrainer(BaseTrainer):
@@ -190,14 +206,27 @@ class DeepSeekV41DSparkTrainer(BaseTrainer):
 
         self.draft_model, self.tokenizer = self.build_models()
         if self.resume_checkpoint_dir is not None:
-            self.draft_model = load_resume_draft_model(
+            requested_block_size = int(self.draft_model.config.block_size)
+            fallback_emb = self.draft_model.embed_tokens.weight.detach()
+            fallback_head = self.draft_model.lm_head.weight.detach()
+            self.draft_model = load_resume_checkpoint(
                 resume_checkpoint_dir=self.resume_checkpoint_dir,
-                draft_model=self.draft_model,
-                device=self.device,
                 precision_dtype=self.precision_dtype,
-                global_rank=self.global_rank,
+                fallback_config=self.draft_model.config,
+                fallback_embed_head=(fallback_emb, fallback_head),
+                requested_block_size=requested_block_size,
             )
+            self.draft_model = move_model_preserving_fp32(
+                self.draft_model, self.device, self.precision_dtype
+            )
+            self.draft_model.set_embedding_head_trainable(False)
+            self._apply_mtp_trainability(self.draft_model)
 
+        self._fsdp_ignored_params = [
+            param
+            for name, param in self.draft_model.named_parameters()
+            if _is_f32_mtp_key(name)
+        ]
         self.model = self.draft_model
         if self.args.train.torch_compile:
             print_on_local_main("Compiling DeepSeekV41DSparkModel with torch.compile(dynamic=True)...")
@@ -351,6 +380,48 @@ class DeepSeekV41DSparkTrainer(BaseTrainer):
             target_config=target_config,
             model_args=model_args,
         )
+        declared_mode = model_args.get("mtp_finetune_mode")
+        # Strict MTP sidecar loading is opt-in by KEY presence: any config declaring
+        # `model.mtp_finetune_mode` (Path 1 / Path 2) must load a local extracted sidecar and
+        # must never fall back to warm-start / from-scratch construction.
+        strict_mtp = "mtp_finetune_mode" in model_args
+        if declared_mode is not None:
+            draft_config.mtp_finetune_mode = str(declared_mode).lower()
+
+        if strict_mtp:
+            if declared_mode is None:
+                raise ValueError(
+                    "model.mtp_finetune_mode is declared but null; expected 'frozen_experts', 'full', "
+                    "or 'heads_only' (remove the key entirely for from-scratch / legacy training)."
+                )
+            pretrained_path = model_args.get("pretrained_draft_path")
+            if not pretrained_path:
+                raise ValueError(
+                    "model.mtp_finetune_mode requires model.pretrained_draft_path pointing to a "
+                    "local extracted `.../model.safetensors` sidecar."
+                )
+            # Strict Path 1 / Path 2: stop instead of silently falling back to warm-start / from-scratch.
+            if not (
+                os.path.isfile(str(pretrained_path))
+                or os.path.isfile(os.path.join(str(pretrained_path), "model.safetensors"))
+            ):
+                raise FileNotFoundError(
+                    f"Strict MTP sidecar not found at `{pretrained_path}` (expected a local "
+                    "`model.safetensors`); refusing warm-start / from-scratch fallback."
+                )
+            print_on_global_main(
+                f"Strict MTP load from local extracted sidecar `{pretrained_path}` "
+                f"(mode={str(declared_mode).lower()})."
+            )
+            draft_model = load_mtp_sidecar(
+                str(pretrained_path),
+                draft_config,
+                precision_dtype=self.precision_dtype,
+            )
+            self._apply_mtp_trainability(draft_model, model_args)
+            return draft_model
+
+        # Legacy non-MTP paths (from-scratch, dense warm-start distillation, sidecar from_pretrained).
         pretrained_path = model_args.get("pretrained_draft_path")
         distill_moe_src = model_args.get("distill_from_moe_sidecar_path")
 
@@ -386,37 +457,94 @@ class DeepSeekV41DSparkTrainer(BaseTrainer):
             draft_model = DeepSeekV41DSparkModel.from_pretrained(
                 pretrained_path,
                 config=draft_config,
-                dtype=self.precision_dtype,
                 ignore_mismatched_sizes=bool(model_args.get("ignore_mismatched_sizes", False)),
             )
         else:
             draft_model = DeepSeekV41DSparkModel(draft_config)
 
-        mtp_mode = str(model_args.get("mtp_finetune_mode", "full")).lower()
-        if mtp_mode == "frozen_experts" or bool(model_args.get("freeze_experts_for_colocated", False)):
-            print_on_local_main(
-                "Path 1 (`frozen_experts` MTP mode): freezing all 3x128 routed MoE experts; "
-                "training main_proj + 512-row MLA + 4-stream mHC + router + shared_experts + MarkovHead + ConfidenceHead..."
-            )
-            for name, param in draft_model.named_parameters():
-                if ".experts." in name:
-                    param.requires_grad_(False)
-        elif mtp_mode == "heads_only" or bool(model_args.get("freeze_backbone_for_ablation", False)):
-            print_on_local_main(
-                "Head-only ablation mode: freezing trunk; training only MarkovHead & ConfidenceHead..."
-            )
-            for name, param in draft_model.named_parameters():
-                is_head = name.startswith(("markov_head.", "confidence_head."))
-                param.requires_grad_(is_head)
-        elif mtp_mode == "full":
-            print_on_local_main(
-                "Path 2 (`full` MTP mode): training all 3-stage MTP parameters including 3x128 routed experts..."
-            )
-        else:
+        self._apply_mtp_trainability(draft_model, model_args)
+        return draft_model
+
+    def _resolve_mtp_mode(self, model_args=None) -> str:
+        model_args = self.args.model if model_args is None else model_args
+        raw_mode = model_args.get("mtp_finetune_mode")
+        mtp_mode = str(raw_mode).lower() if raw_mode is not None else "full"
+        if mtp_mode not in ("frozen_experts", "full", "heads_only"):
             raise ValueError(
                 f"Unsupported mtp_finetune_mode={mtp_mode!r} (expected 'frozen_experts', 'full', or 'heads_only')"
             )
-        return draft_model
+        if bool(model_args.get("freeze_experts_for_colocated", False)):
+            return "frozen_experts"
+        if bool(model_args.get("freeze_backbone_for_ablation", False)):
+            return "heads_only"
+        return mtp_mode
+
+    def _apply_mtp_trainability(self, model: DeepSeekV41DSparkModel, model_args=None) -> None:
+        mode = self._resolve_mtp_mode(model_args)
+        for name, param in model.named_parameters():
+            if name.startswith(("embed_tokens.", "lm_head.")):
+                param.requires_grad_(False)
+            else:
+                param.requires_grad_(True)
+        if mode == "frozen_experts":
+            print_on_global_main(
+                "Path 1 (`frozen_experts` MTP mode): freezing all 3x128 routed MoE experts; "
+                "training main_proj + 512-row MLA + 4-stream mHC + router + shared_experts + MarkovHead + ConfidenceHead..."
+            )
+            for name, param in model.named_parameters():
+                if ".experts." in name:
+                    param.requires_grad_(False)
+        elif mode == "heads_only":
+            print_on_global_main(
+                "Head-only ablation mode: freezing trunk; training only MarkovHead & ConfidenceHead..."
+            )
+            for name, param in model.named_parameters():
+                param.requires_grad_(name.startswith(("markov_head.", "confidence_head.")))
+        else:
+            print_on_global_main(
+                "Path 2 (`full` MTP mode): training all 3-stage MTP parameters including 3x128 routed experts..."
+            )
+
+    def _sync_gradients_before_clip(self):
+        params = [
+            p for p in getattr(self, "_fsdp_ignored_params", []) if p.requires_grad
+        ]
+        if not params or not dist.is_available() or not dist.is_initialized():
+            return
+        flags = torch.tensor(
+            [1 if p.grad is not None else 0 for p in params],
+            device=self.device,
+            dtype=torch.int32,
+        )
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+        for param, flag in zip(params, flags.tolist()):
+            if int(flag) == 0:
+                param.grad = None
+                continue
+            if param.grad is None:
+                param.grad = torch.zeros_like(param)
+            dist.all_reduce(param.grad, op=dist.ReduceOp.SUM)
+            param.grad.div_(float(self.world_size))
+
+    def _wrap_with_fsdp(self, model):
+        # DS-only override: keep base_trainer's default `buffer_dtype=precision_dtype` for the other
+        # trainers, but disable FSDP buffer casting here so FP32 mHC / attn_sink / gate.bias buffers
+        # stay exact float32.
+        fsdp_kwargs = _build_fsdp_kwargs(
+            sharding_strategy_name=self.args.train.sharding_strategy,
+            precision_dtype=self.precision_dtype,
+            world_size=self.world_size,
+            buffer_dtype=None,
+        )
+        ignored = getattr(self, "_fsdp_ignored_params", None)
+        if not ignored:
+            ignored = [
+                param for name, param in model.named_parameters() if _is_f32_mtp_key(name)
+            ]
+            self._fsdp_ignored_params = ignored
+        fsdp_kwargs["ignored_states"] = list(ignored)
+        fsdp_kwargs["auto_wrap_policy"] = _DSV41_FSDP_AUTO_WRAP_POLICY
+        return FSDP(model, **fsdp_kwargs)
 
     def build_models(self):
         model_args = self.args.model
@@ -430,12 +558,11 @@ class DeepSeekV41DSparkTrainer(BaseTrainer):
         draft_model = self._build_draft_model(
             target_config=target_config,
             model_args=model_args,
-        ).to(device=self.device, dtype=self.precision_dtype)
-
-        # Keep mHC & attention sink parameters in FP32 (`use_orig_params=True` FSDP supports mixed param dtypes)
-        for name, param in draft_model.named_parameters():
-            if _is_f32_mtp_key(name):
-                param.data = param.data.float()
+        )
+        # Preserve FP32 mHC / attn_sink params and gate/rotary buffers through device move.
+        draft_model = move_model_preserving_fp32(
+            draft_model, self.device, self.precision_dtype
+        )
 
         emb_source = model_args.get("embed_head_source_path") or tokenizer_repo
         emb_w, head_w = load_target_embed_and_head_fast(emb_source, self.precision_dtype)

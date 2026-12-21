@@ -299,9 +299,10 @@ class DeepSeekV41MLASWAAttention(nn.Module):
     def _apply_grouped_wo(self, attn_out_bshd: torch.Tensor) -> torch.Tensor:
         # `attn_out_bshd`: `[B, Q, H, kv_latent_dim]` -> group into `[B, Q, G, (H/G)*512]`
         bsz, q_len, _, _ = attn_out_bshd.shape
-        grp_in = self.wo_a.weight.size(1)
+        grp_in = self.wo_a.in_features
         grouped = attn_out_bshd.reshape(bsz, q_len, self.o_num_groups, grp_in)
-        wo_a_3d = self.wo_a.weight.view(self.o_num_groups, self.o_rank_per_group, grp_in)
+        wo_a_weight = self.wo_a.weight
+        wo_a_3d = wo_a_weight.view(self.o_num_groups, self.o_rank_per_group, grp_in)
         o_low = torch.einsum("bqgi,goi->bqgo", grouped, wo_a_3d).reshape(bsz, q_len, self.o_total_rank)
         return self.wo_b(o_low)
 
@@ -936,6 +937,10 @@ class DeepSeekV41DSparkModel(PreTrainedModel):
         )
 
         conf_pred = self.predict_confidence_step(out_4d, prev_token_ids=prev_toks)
+        # Training forward produces `[B, num_blocks, block_size, 1]` from the `[..., 1]` linear head;
+        # drop ONLY the trailing unit dim so loss targets `[B, num_blocks, block_size]` align.
+        if conf_pred is not None and conf_pred.ndim == 4 and conf_pred.size(-1) == 1:
+            conf_pred = conf_pred.squeeze(-1)
         return DSparkForwardOutput(
             draft_logits=draft_logits,
             target_ids=target_ids,
