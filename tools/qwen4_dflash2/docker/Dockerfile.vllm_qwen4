@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1.7
+# High-Throughput Target Regeneration & Verification Serving Container (`vllm` / `sglang`)
+# Used for fast on-policy `<think>` regeneration (`prepare_onpolicy_data.py`) and
+# SGLang / vLLM speculative decoding evaluation (`benchmark_openai_server.py`).
+
+ARG BASE_IMAGE=vllm/vllm-openai:qwen4
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    HF_HUB_ENABLE_HF_TRANSFER=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl \
+        git \
+        jq \
+        numactl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir hf_transfer safetensors requests
+
+WORKDIR /workspace/DeepSpec
+ENTRYPOINT []
+CMD ["bash"]

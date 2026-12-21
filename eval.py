@@ -3,11 +3,14 @@ import argparse
 import json
 import torch
 from transformers import AutoConfig
+from deepspec.eval.dflash2 import Qwen3DFlash2Evaluator
 from deepspec.eval.dspark import Gemma4DSparkEvaluator, Qwen3DSparkEvaluator
 from deepspec.eval.eagle3 import Gemma4Eagle3Evaluator, Qwen3Eagle3Evaluator
 from deepspec.utils import CustomJSONEncoder
 
 EVALUATORS = {
+    "Qwen3DFlash2Model": Qwen3DFlash2Evaluator,
+    "DFlash2DraftModel": Qwen3DFlash2Evaluator,
     "Qwen3DSparkModel": Qwen3DSparkEvaluator,
     "Gemma4DSparkModel": Gemma4DSparkEvaluator,
     "Qwen3Eagle3Model": Qwen3Eagle3Evaluator,
@@ -33,6 +36,11 @@ def parse_args():
     parser.add_argument("--draft_name_or_path",type=str,required=True)
     parser.add_argument("--max-new-tokens", type=int, default=2048)
     parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument(
+        "--enable-thinking",
+        action="store_true",
+        help="Enable thinking mode (`enable_thinking=True`) when rendering evaluation prompts (recommended for Qwen4).",
+    )
     parser.add_argument(
         "--confidence-threshold",
         type=float,

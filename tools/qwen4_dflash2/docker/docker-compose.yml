@@ -1,0 +1,185 @@
+name: deepspec-qwen4-dflash2
+
+# Native DeepSpec 8-GPU Zero-Disk Online DFlash2 Training, QAT-LoRA & FP8/NVFP4 Topology
+# - GPUs 0..3 (`qwen4-tap-server`)   : Multi-GPU `tap_server.py` streaming `DSTAP002` BF16 taps (0 TB disk)
+# - GPUs 4..7 (`deepspec-trainer`)   : Native DeepSpec `train.py` (`Qwen3DFlash2Trainer` FSDP + FlexAttention + CE + L1)
+# - Profile `regen` (`qwen4-vllm`)   : TP4/TP8 vLLM server for fast on-policy `<think>` trace regeneration
+# - Profile `qat` (`deepspec-qat`)   : 1-epoch on-policy NVFP4 QAT-LoRA recovery (`qat_lora_nvfp4.py`)
+# - Profile `quant` (`deepspec-quant`): 35-linear `FP8_DYNAMIC` + `ModelOpt` `W4A16` NVFP4 export & `uint8` audit
+
+x-common-volumes: &common-volumes
+  - ${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface
+  - ../../../:/workspace/DeepSpec
+  - ${CKPT_ROOT:-~/checkpoints}:/root/checkpoints
+  - ${TB_ROOT:-~/tensorboard}:/root/tensorboard
+  - ${DATA_ROOT:-../../../artifacts}:/workspace/DeepSpec/artifacts
+
+services:
+  qwen4-tap-server:
+    build:
+      context: ../../../
+      dockerfile: tools/qwen4_dflash2/docker/Dockerfile.deepspec
+    image: local/deepspec-dflash2:latest
+    container_name: deepspec-qwen4-tap-server
+    ipc: host
+    shm_size: "64gb"
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    network_mode: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${TAP_GPUS:-0,1,2,3}
+      - CUDA_VISIBLE_DEVICES=0,1,2,3
+      - HF_TOKEN=${HF_TOKEN:-}
+      - TARGET_TAP_MODEL=${TARGET_TAP_MODEL:-Qwen/Qwen4-35B-A3B}
+      - TAP_HOST=${TAP_HOST:-127.0.0.1}
+      - TAP_PORT=${TAP_PORT:-18100}
+    volumes: *common-volumes
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1", "2", "3"]
+              capabilities: [gpu]
+    working_dir: /workspace/DeepSpec
+    command: >
+      bash -lc "
+      python3 tools/qwen4_dflash2/scripts/tap_server.py
+        --model \"$${TARGET_TAP_MODEL}\"
+        --host \"$${TAP_HOST}\"
+        --port \"$${TAP_PORT}\"
+      "
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import os,urllib.request; h=os.environ.get('TAP_HOST','127.0.0.1'); p=os.environ.get('TAP_PORT','18100'); urllib.request.urlopen('ht'+'tp://'+h+':'+p+'/health', timeout=4)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 120s
+
+  deepspec-trainer:
+    image: local/deepspec-dflash2:latest
+    container_name: deepspec-dflash2-trainer
+    depends_on:
+      qwen4-tap-server:
+        condition: service_healthy
+    ipc: host
+    shm_size: "64gb"
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    network_mode: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${TRAIN_GPUS:-4,5,6,7}
+      - CUDA_VISIBLE_DEVICES=0,1,2,3
+      - HF_TOKEN=${HF_TOKEN:-}
+      - TAP_HOST=${TAP_HOST:-127.0.0.1}
+      - TAP_PORT=${TAP_PORT:-18100}
+    volumes: *common-volumes
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["4", "5", "6", "7"]
+              capabilities: [gpu]
+    working_dir: /workspace/DeepSpec
+    command: ["bash", "tools/qwen4_dflash2/scripts/run_deepspec_online_8gpu.sh", "--stage", "public", "--external-tap-server"]
+
+  qwen4-vllm-regen:
+    build:
+      context: ../../../
+      dockerfile: tools/qwen4_dflash2/docker/Dockerfile.vllm_qwen4
+    image: local/deepspec-vllm-qwen4:latest
+    container_name: deepspec-vllm-qwen4
+    profiles: ["regen"]
+    ipc: host
+    shm_size: "64gb"
+    network_mode: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${REGEN_GPUS:-0,1,2,3}
+      - CUDA_VISIBLE_DEVICES=0,1,2,3
+      - HF_TOKEN=${HF_TOKEN:-}
+      - REGEN_MODEL=${REGEN_MODEL:-RadixArk/Qwen4-35B-A3B-NVFP4}
+      - VLLM_PORT=${VLLM_PORT:-8000}
+    volumes: *common-volumes
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1", "2", "3"]
+              capabilities: [gpu]
+    command: >
+      bash -lc "
+      vllm serve \"$${REGEN_MODEL}\"
+        --tensor-parallel-size 4
+        --port \"$${VLLM_PORT}\"
+        --max-model-len 16384
+        --trust-remote-code
+      "
+
+  deepspec-qat-lora:
+    image: local/deepspec-dflash2:latest
+    container_name: deepspec-dflash2-qat-lora
+    profiles: ["qat"]
+    ipc: host
+    shm_size: "64gb"
+    network_mode: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${QAT_GPUS:-0,1,2,3}
+      - CUDA_VISIBLE_DEVICES=0,1,2,3
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes: *common-volumes
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1", "2", "3"]
+              capabilities: [gpu]
+    working_dir: /workspace/DeepSpec
+    command: >
+      bash -lc "
+      python3 tools/qwen4_dflash2/scripts/qat_lora_nvfp4.py train
+        --checkpoint /root/checkpoints/deepspec/dflash2_block8_qwen4_35b_a3b_private/step_latest/serving_dflash2
+        --target-model ${TARGET_TAP_MODEL:-Qwen/Qwen4-35B-A3B}
+        --train-jsonl /workspace/DeepSpec/artifacts/datasets/qwen4_private_85_replay_15.jsonl
+        --mode w4a16
+        --epochs 1
+        --output-dir /workspace/DeepSpec/artifacts/checkpoints/qwen4_dflash2_private_qat_bf16
+      "
+
+  deepspec-quantizer:
+    image: local/deepspec-dflash2:latest
+    container_name: deepspec-dflash2-quantizer
+    profiles: ["quant"]
+    ipc: host
+    shm_size: "32gb"
+    network_mode: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${QUANT_GPUS:-0,1}
+      - CUDA_VISIBLE_DEVICES=0,1
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes: *common-volumes
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1"]
+              capabilities: [gpu]
+    working_dir: /workspace/DeepSpec
+    command: >
+      bash -lc "
+      SRC_CKPT=${SRC_CKPT:-/root/checkpoints/deepspec/dflash2_block8_qwen4_35b_a3b_private/step_latest/serving_dflash2} &&
+      python3 tools/qwen4_dflash2/scripts/quantize_dflash2.py fp8
+        --checkpoint \"$${SRC_CKPT}\"
+        --output-dir /workspace/DeepSpec/artifacts/checkpoints/qwen4_dflash2_fp8 &&
+      python3 tools/qwen4_dflash2/scripts/quantize_dflash2.py nvfp4-modelopt
+        --checkpoint \"${NVFP4_SRC_CKPT:-$${SRC_CKPT}}\"
+        --target-model ${TARGET_TAP_MODEL:-Qwen/Qwen4-35B-A3B}
+        --calib-jsonl /workspace/DeepSpec/artifacts/datasets/qwen4_private_85_replay_15.jsonl
+        --mode w4a16
+        --output-dir /workspace/DeepSpec/artifacts/checkpoints/qwen4_dflash2_nvfp4_w4a16
+      "
