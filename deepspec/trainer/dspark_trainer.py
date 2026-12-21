@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 from typing import Any
 
@@ -17,6 +18,7 @@ from deepspec.modeling.dspark.deepseek_v41 import (
     DeepSeekV41DSparkConfig,
     DeepSeekV41DSparkModel,
     build_draft_config as build_deepseek_v41_draft_config,
+    distill_moe_sidecar_into_dense_model,
 )
 from deepspec.modeling.dspark.gemma4 import Gemma4DSparkModel
 from deepspec.modeling.dspark.gemma4.config import (
@@ -147,8 +149,10 @@ class DeepSeekV41DSparkTrainer(BaseTrainer):
     - Streams ONLY `embed_tokens.weight` + `lm_head.weight` (~2.65 GB BF16) from the 48-shard
       `510.30 GB` `DeepSeek-V4.1-Flash-1214` safetensors index via `load_target_embed_and_head_fast`
       instead of loading the 748B model onto CPU RAM on every rank.
-    - Supports warm-starting from the extracted `1214` bundled DSpark sidecar (`model.pretrained_draft_path`)
-      as well as low-VRAM colocated head/MLA fine-tuning (`model.freeze_experts_for_colocated`).
+    - Supports warm-starting from the extracted `1214` bundled DSpark sidecar (`model.pretrained_draft_path`),
+      automatic rank-0 MoE-128 -> Dense-13824 SVD/Cholesky + `VanillaMarkov` -> `RNNHead` distillation
+      (`model.distill_from_moe_sidecar_path`), and low-VRAM colocated head/MLA fine-tuning
+      (`model.freeze_experts_for_colocated`).
     - Automatically exports `<step_*>/serving_dspark/` sidecars on every checkpoint.
     """
 
@@ -265,13 +269,108 @@ class DeepSeekV41DSparkTrainer(BaseTrainer):
             "`data.train_jsonl_path` (zero-disk OnlineTapDataset) must be set."
         )
 
+    def _materialize_rank0_moe_to_dense_warmstart(
+        self,
+        *,
+        draft_config: DeepSeekV41DSparkConfig,
+        moe_sidecar_path: str,
+        cache_out_dir: str,
+        model_args,
+    ) -> str:
+        """
+        Run MoE-128 -> Dense-13824 SVD/Cholesky + VanillaMarkov -> RNNHead distillation ONCE on
+        global rank 0 and write the compact 1.86 GiB checkpoint so all 8 FSDP ranks load bit-identical
+        initial weights without 8x 26.18 GiB duplicate host-RAM loads.
+        """
+        if is_global_main_process():
+            print_on_global_main(
+                f"Rank-0 Warm-Start Distillation: converting MoE-128 sidecar `{moe_sidecar_path}` "
+                f"-> Dense-MLA (`{cache_out_dir}`, method={model_args.get('distill_method', 'svd_hybrid')})..."
+            )
+            dense_tmp = DeepSeekV41DSparkModel(draft_config).to(dtype=self.precision_dtype)
+            report = distill_moe_sidecar_into_dense_model(
+                dense_model=dense_tmp,
+                moe_sidecar_path=moe_sidecar_path,
+                method=str(model_args.get("distill_method", "svd_hybrid")),
+                num_calib_samples=int(model_args.get("distill_calib_samples", 4096)),
+                num_val_samples=int(model_args.get("distill_val_samples", 1024)),
+                ridge_lambda_rel=float(model_args.get("distill_ridge_lambda", 0.05)),
+                collinear_cosine=float(model_args.get("distill_collinear_cosine", 0.85)),
+                device=self.device,
+                seed=int(self.args.seed),
+            )
+            out_p = pathlib.Path(cache_out_dir)
+            out_p.mkdir(parents=True, exist_ok=True)
+            clean_sd = {
+                k: v.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+                for k, v in dense_tmp.state_dict().items()
+                if not k.startswith(("embed_tokens.", "lm_head.", "rotary_emb."))
+            }
+            save_file(
+                clean_sd,
+                str(out_p / "model.safetensors"),
+                metadata={
+                    "format": "pt",
+                    "producer": "deepspec_rank0_moe_to_dense_warmstart",
+                    "target_revision_lock": "deepseek-v4.1-flash-1214",
+                },
+            )
+            cfg_dict = draft_config.to_dict()
+            cfg_dict.update(
+                {
+                    "architectures": ["DeepSeekV41DSparkModel"],
+                    "model_type": "deepseek_v41_dspark",
+                    "has_embed_tokens": False,
+                    "tie_word_embeddings": False,
+                    "torch_dtype": "bfloat16",
+                }
+            )
+            cfg_dict.pop("_attn_implementation", None)
+            (out_p / "config.json").write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
+            (out_p / "distillation_audit.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            del dense_tmp, clean_sd
+            print_on_global_main(f"Completed rank-0 MoE -> Dense-MLA warm-start distillation at `{out_p}`.")
+
+        if dist.is_initialized():
+            dist.barrier()
+        return cache_out_dir
+
     def _build_draft_model(self, *, target_config, model_args) -> DeepSeekV41DSparkModel:
         draft_config: DeepSeekV41DSparkConfig = build_deepseek_v41_draft_config(
             target_config=target_config,
             model_args=model_args,
         )
         pretrained_path = model_args.get("pretrained_draft_path")
-        if pretrained_path:
+        distill_moe_src = model_args.get("distill_from_moe_sidecar_path")
+
+        has_pretrained_on_disk = bool(
+            pretrained_path
+            and (
+                os.path.exists(os.path.join(str(pretrained_path), "model.safetensors"))
+                or (not os.path.isdir(str(pretrained_path)) and not str(pretrained_path).startswith(("./", "../", "/")))
+            )
+        )
+
+        if (
+            not has_pretrained_on_disk
+            and self.resume_checkpoint_dir is None
+            and draft_config.ffn_type == "dense"
+            and distill_moe_src
+            and os.path.exists(os.path.join(str(distill_moe_src), "model.safetensors"))
+        ):
+            cache_dest = str(
+                pretrained_path
+                or os.path.join(self.checkpoint_dir_root, "warmstart_distilled_dense_mla")
+            )
+            pretrained_path = self._materialize_rank0_moe_to_dense_warmstart(
+                draft_config=draft_config,
+                moe_sidecar_path=str(distill_moe_src),
+                cache_out_dir=cache_dest,
+                model_args=model_args,
+            )
+            has_pretrained_on_disk = True
+
+        if pretrained_path and has_pretrained_on_disk:
             print_on_local_main(f"Warm-starting DeepSeekV41DSparkModel from `{pretrained_path}`...")
             draft_model = DeepSeekV41DSparkModel.from_pretrained(
                 pretrained_path,

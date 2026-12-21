@@ -1,17 +1,23 @@
 """High-Concurrency SM120 Compact Dense-MLA + RNN + ConfidenceHead DSpark Config (`DeepSeek-V4.1-Flash-1214`).
 
 Engineered specifically for high-throughput `DP8+EP8` serving on `8x RTX PRO 5000 72GB Blackwell (sm_120)`
-(`B >= 220..512`), where the native 128-expert MoE DSpark sidecar (~7.9-8.5 GB) suffers draft MoE
+(`B >= 220..512`), where the native 128-expert MoE DSpark sidecar (~7.6-8.5 GB) suffers draft MoE
 weight-bandwidth contention and uncalibrated SPS verify overhead:
-1. `ffn_type="dense"` (`intermediate_size=13824`, matching `--draft-arch dense_mla`): replaces the
-   128 routed experts per stage with a single coalesced SwiGLU MLP (`996,229,248` sidecar params ->
-   `~1.86 GiB` BF16 / `~590 MiB` in NVFP4/MXFP4 vs `14.06B` / `~7.6-8.5 GB` MoE-128, fitting cleanly
-   inside SM120 L2/DRAM streaming bandwidth at `B=512`).
-2. `markov_head_type="rnn"` (`markov_rank=256`): replaces memoryless pairwise `VanillaMarkov` with
-   `RNNHead`, propagating recurrent token-transition state across all 5 draft slots.
-3. `confidence_head_alpha=1.0` (`AcceptRatePredictor` conditioned on `[h_k ; prev_emb_k]`): feeds
-   `tools/deepseek_v41_dspark/scripts/calibrate_prefix_scheduler.py` to solve batch-dependent dynamic
-   truncation thresholds `tau*(B)` (`compact` verify mode) that prevent throughput collapse at `B=512`.
+1. `ffn_type="dense"` (`intermediate_size=13824 = 6 x 2304`, matching `--draft-arch dense_mla`):
+   replaces the 128 routed experts per stage with a single coalesced SwiGLU MLP (`996,229,248`
+   sidecar params -> `~1.86 GiB` BF16 / `~590 MiB` in NVFP4/MXFP4 vs `14.06B` / `~7.6-8.5 GB`
+   MoE-128, fitting cleanly inside SM120 L2/DRAM streaming bandwidth at `B=512`).
+2. Warm-Start MoE-128 -> Dense-13824 Expert Distillation (`distill_from_moe_sidecar_path`):
+   - Transfers `fc`, `hidden_norm`, `norm`, all 3 shared-latent `MLA-SWA-128` blocks, layer norms,
+     and `AcceptRatePredictor` (`confidence_head`) verbatim from the `1214` bundled sidecar.
+   - Preserves `shared_experts` (`2304` channels) losslessly in `[0:2304]` and distills all `128`
+     routed experts into `[2304:13824]` (`11,520` channels) via router-weighted Hamilton rank
+     allocation + gate-collinear rank-1 QR/SVD bilinear neuron fusion (`distill_method="svd_hybrid"`),
+     followed by closed-form Prior-Anchored Cholesky Ridge Refit on `down_proj`.
+   - Transfers `VanillaMarkov` (`markov_w1`, `markov_w2`) into `RNNHead` with optimal `tanh` gain so
+     step-0 logits match `VanillaMarkov` (`>0.995` cosine) before recurrent fine-tuning begins.
+3. `confidence_head_alpha=1.0`: feeds `tools/deepseek_v41_dspark/scripts/calibrate_prefix_scheduler.py`
+   to solve batch-dependent dynamic truncation thresholds `tau*(B)` (`compact` verify mode).
 """
 
 import os
@@ -27,9 +33,14 @@ model = dict(
     target_model_name_or_path=DEEPSEEK_V41_FLASH_1214,
     tokenizer_name_or_path=DEEPSEEK_V41_FLASH_1214,
     target_revision_lock="deepseek-v4.1-flash-1214",
-    # Optional: pass `--opts model.pretrained_draft_path=... model.ignore_mismatched_sizes=True`
-    # to warm-start MLA + fc + hidden_norm from the extracted 1214 bundled DSpark sidecar
-    pretrained_draft_path=None,
+    # Materialized warm-start checkpoint path (auto-built on rank 0 from `distill_from_moe_sidecar_path` if missing)
+    pretrained_draft_path="./artifacts/checkpoints/deepseek_v41_flash_1214_distilled_dense_mla_rnn",
+    distill_from_moe_sidecar_path="./artifacts/checkpoints/deepseek_v41_flash_1214_bundled_dspark",
+    distill_method="svd_hybrid",
+    distill_calib_samples=4096,
+    distill_val_samples=1024,
+    distill_ridge_lambda=0.05,
+    distill_collinear_cosine=0.85,
     ignore_mismatched_sizes=False,
     num_target_layers=40,
     num_draft_layers=3,
@@ -42,7 +53,7 @@ model = dict(
     o_lora_rank=1024,
     o_num_groups=8,
     sliding_window=128,
-    # Compact Dense SwiGLU FFN (`dense_mla`) instead of 128-expert MoE
+    # Compact Dense SwiGLU FFN (`dense_mla`, 13824 = 2304 shared + 11520 distilled routed subspace)
     ffn_type="dense",
     intermediate_size=13824,
     block_size=5,
@@ -64,13 +75,13 @@ model = dict(
 
 train = dict(
     trainer_cls=DeepSeekV41DSparkTrainer,
-    lr=4.0e-4,
+    lr=2.5e-4,
     warmup_ratio=0.04,
     weight_decay=0.01,
     precision="bf16",
     local_batch_size=1,
     global_batch_size=64,
-    num_train_epochs=4,
+    num_train_epochs=2,
     max_train_steps=None,
     max_grad_norm=1.0,
     sharding_strategy="shard_grad_op",

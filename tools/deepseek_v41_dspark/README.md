@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash-1214 × DSpark Training, Quantization & SM120 Calibration Suite
 
-Native `DeepSpec` (`arXiv:2607.05147`) end-to-end training, sidecar extraction, `BF16` → `FP8` → `NVFP4`/`MXFP4` `QAT-LoRA` quantization, and SM120 Hardware-Aware Prefix Scheduler (`STS`) calibration pipeline for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (`arXiv:2609.19969`).
+Native `DeepSpec` (`arXiv:2607.05147`) end-to-end training, sidecar extraction, MoE-to-Dense SVD/Cholesky warm-start distillation, `BF16` → `FP8` → `NVFP4`/`MXFP4` `QAT-LoRA` quantization, and SM120 Hardware-Aware Prefix Scheduler (`STS`) calibration pipeline for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (`arXiv:2609.19969`).
 
 ## 1. Verified `DeepSeek-V4.1-Flash-1214` & Native `DSpark` Architecture Contract
 
@@ -9,9 +9,9 @@ Native `DeepSpec` (`arXiv:2607.05147`) end-to-end training, sidecar extraction, 
 | **Backbone** | `40` CED layers (`20` enc + `20` dec), `552B` MoE + `196B` Engram (`48` shards, `510.30 GB`) | `3` MLA-SWA-128 stages (`layers.0..2`), shares frozen `embed_tokens` & `lm_head` | `3` MLA-SWA-128 stages (`ffn_type="dense"`) |
 | **Hidden / Vocab** | `H = 5120`, `V = 129280`, `4` mHC parallel residual streams | `H = 5120`, `V = 129280`, `fc: 15360 -> 5120` + `hidden_norm` | `H = 5120`, `V = 129280`, `fc: 15360 -> 5120` + `hidden_norm` |
 | **Attention** | Shared-latent MLA (`512` KV latent + `64` decoupled RoPE, `q_lora=1280`, 8-grp `o_lora=1024`) | Identical shared-latent MLA + **bidirectional** block-5 + `SWA-128` context | Identical shared-latent MLA + **bidirectional** block-5 + `SWA-128` context |
-| **FFN / Experts** | `384` routed top-6 + `1` shared (`I_moe = 2304`), MXFP4 experts + FP8 dense | `128` routed top-3 + `1` shared (`I_moe = 2304`, `14.06B` params, `1,173` quantizable linears) | Dense SwiGLU (`I = 13824`, `996.2M` params, `21` quantizable linears, `~590 MiB` NVFP4) |
+| **FFN / Experts** | `384` routed top-6 + `1` shared (`I_moe = 2304`), MXFP4 experts + FP8 dense | `128` routed top-3 + `1` shared (`I_moe = 2304`, `14.06B` params, `1,173` quantizable linears) | Dense SwiGLU (`I = 13824 = 2304 shared + 11520 SVD-distilled`, `996.2M` params, `21` quantizable linears, `~590 MiB` NVFP4) |
 | **Tap Contract** | Post-layers `[36, 37, 38]` (= layer inputs `37, 38, 39`) | **Mean across the 4 mHC streams** (`--no-enable-decoder-swa-bounded-replay`) | **Mean across the 4 mHC streams** (`--no-enable-decoder-swa-bounded-replay`) |
-| **Heads & Block** | Continuous `reasoning_effort=1..100`, `T=1.0`, `top_p=0.95` | `block_size=5` (`mask_token_id=128799`), `VanillaMarkov` (`r=256`) + `AcceptRatePredictor` | `block_size=5`, recurrent `RNNHead` (`r=256`) + `AcceptRatePredictor` |
+| **Heads & Block** | Continuous `reasoning_effort=1..100`, `T=1.0`, `top_p=0.95` | `block_size=5` (`mask_token_id=128799`), `VanillaMarkov` (`r=256`) + `AcceptRatePredictor` | `block_size=5`, step-0 warm-started `RNNHead` (`r=256`) + `AcceptRatePredictor` |
 
 ## 2. Three Critical Engineering Guardrails
 
@@ -51,15 +51,22 @@ python3 tools/deepseek_v41_dspark/scripts/prepare_onpolicy_dsv41.py blend \
   --private-ratio 0.85
 ```
 
-### Step 3 — Train `BF16` DSpark + Run `QAT-LoRA` + Export `FP8` / `NVFP4` / `MXFP4`
+### Step 3 — Warm-Start Distill (for `Dense-MLA-RNN`), Train `BF16`, Run `QAT-LoRA` & Export `FP8` / `NVFP4` / `MXFP4`
 
 ```bash
+# Optional standalone MoE-128 -> Dense-13824 SwiGLU SVD/Cholesky + VanillaMarkov -> RNNHead warm-start
+# (also triggered automatically by run_dsv41_dspark_pipeline.sh --stage dense_mla_rnn or rank 0 of train.py)
+python3 tools/deepseek_v41_dspark/scripts/distill_moe_to_dense_dspark.py distill \
+  --moe-sidecar ./artifacts/checkpoints/deepseek_v41_flash_1214_bundled_dspark \
+  --output-dir ./artifacts/checkpoints/deepseek_v41_flash_1214_distilled_dense_mla_rnn \
+  --method svd_hybrid
+
 # Native 128-expert Top-3 MoE DSpark domain adaptation (Single-Node 8x 72GB Rolling-Shard)
 bash tools/deepseek_v41_dspark/scripts/run_dsv41_dspark_pipeline.sh \
   --stage private \
   --topology rolling
 
-# High-Concurrency SM120 Compact Dense-MLA + RNNHead + ConfidenceHead variant
+# High-Concurrency SM120 Compact Dense-MLA + RNNHead + ConfidenceHead variant (warm-started from distilled 1214)
 bash tools/deepseek_v41_dspark/scripts/run_dsv41_dspark_pipeline.sh \
   --stage dense_mla_rnn \
   --topology rolling
@@ -68,6 +75,6 @@ bash tools/deepseek_v41_dspark/scripts/run_dsv41_dspark_pipeline.sh \
 ### Step 4 — Evaluate Acceptance & Solve SM120 `DP8+EP8` Dynamic Thresholds `tau*(B)`
 
 ```bash
-bash tools/deepseek_v41_dspark/scripts/run_dsv41_benchmarks.sh \
+DRAFT_ARCH=dense bash tools/deepseek_v41_dspark/scripts/run_dsv41_benchmarks.sh \
   ./artifacts/checkpoints/dspark_dense_mla_rnn_block5_deepseek_v41_flash_1214_nvfp4_w4a16
 ```

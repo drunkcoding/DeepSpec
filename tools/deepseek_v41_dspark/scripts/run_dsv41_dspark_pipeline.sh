@@ -92,11 +92,22 @@ case "${STAGE}" in
 esac
 
 BUNDLED_SIDECAR="./artifacts/checkpoints/deepseek_v41_flash_1214_bundled_dspark"
-if [[ "${STAGE}" == "private" && ! -f "${BUNDLED_SIDECAR}/model.safetensors" ]]; then
-  echo "[Step 1] Extracting bundled 3-stage DSpark sidecar from ${TARGET_MODEL} (enforcing 1214 revision lock)..."
+DISTILLED_DENSE_SIDECAR="./artifacts/checkpoints/deepseek_v41_flash_1214_distilled_dense_mla_rnn"
+DISTILL_METHOD="${DISTILL_METHOD:-svd_hybrid}"
+
+if [[ ( "${STAGE}" == "private" || "${STAGE}" == "dense_mla_rnn" ) && ! -f "${BUNDLED_SIDECAR}/model.safetensors" ]]; then
+  echo "[Step 1A] Extracting bundled 3-stage DSpark sidecar from ${TARGET_MODEL} (enforcing 1214 revision lock)..."
   python3 tools/deepseek_v41_dspark/scripts/extract_bundled_dspark_1214.py extract \
     --source-model "${TARGET_MODEL}" \
     --output-dir "${BUNDLED_SIDECAR}"
+fi
+
+if [[ "${STAGE}" == "dense_mla_rnn" && ! -f "${DISTILLED_DENSE_SIDECAR}/model.safetensors" ]]; then
+  echo "[Step 1B] Distilling 128-expert Top-3 MoE -> 13824-wide Dense-MLA SwiGLU + VanillaMarkov -> RNNHead (${DISTILL_METHOD})..."
+  python3 tools/deepseek_v41_dspark/scripts/distill_moe_to_dense_dspark.py distill \
+    --moe-sidecar "${BUNDLED_SIDECAR}" \
+    --output-dir "${DISTILLED_DENSE_SIDECAR}" \
+    --method "${DISTILL_METHOD}"
 fi
 
 LAST_SHARD_DIR=""

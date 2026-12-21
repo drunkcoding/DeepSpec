@@ -50,7 +50,8 @@ MXFP4_E2M1_LUT = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=to
 DSPARK_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^(?:model\.)?dspark\.layers\.([0-2])\.(.*)$"), r"layers.\1.\2"),
     (re.compile(r"^(?:model\.)?dspark\.(fc|hidden_norm|norm)\.(.*)$"), r"\1.\2"),
-    (re.compile(r"^(?:model\.)?dspark\.markov\.(w1|w2)(?:\.weight)?$"), r"markov_head.\1.weight"),
+    (re.compile(r"^(?:model\.)?dspark\.markov\.(?:markov_)?(w1|w2)(?:\.weight)?$"), r"markov_head.markov_\1.weight"),
+    (re.compile(r"^(?:model\.)?dspark\.markov_head\.(?:markov_)?(w1|w2)(?:\.weight)?$"), r"markov_head.markov_\1.weight"),
     (re.compile(r"^(?:model\.)?dspark\.markov_head\.(.*)$"), r"markov_head.\1"),
     (re.compile(r"^(?:model\.)?dspark\.confidence_head\.(.*)$"), r"confidence_head.\1"),
     # Fallback for checkpoints storing the 3 DSpark stages as layers 40..42 above the 40 CED layers
@@ -62,6 +63,8 @@ DSPARK_PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 SUBKEY_NORMALIZATIONS: tuple[tuple[str, str], ...] = (
     (".self_attn.o_a_proj.weight", ".self_attn.o_group_weight"),
     (".mlp.gate.e_score_correction_bias", ".mlp.e_score_correction_bias"),
+    ("markov_head.w1.weight", "markov_head.markov_w1.weight"),
+    ("markov_head.w2.weight", "markov_head.markov_w2.weight"),
 )
 
 
@@ -368,7 +371,7 @@ def cmd_self_test(_: argparse.Namespace) -> None:
                     127,
                     dtype=torch.uint8,
                 )
-            elif k.startswith("markov_head.w"):
+            elif k.startswith("markov_head.") and ("w1" in k or "w2" in k):
                 w_name = "w1" if "w1" in k else "w2"
                 shard_tensors[f"model.dspark.markov.{w_name}"] = v.clone()
             else:
